@@ -1,0 +1,34 @@
+# Python & IDE
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+
+# Sensitive data directories
+test_files/
+input/
+output/
+archive/
+logs/
+
+# Statement, ledger, and debug artifacts (case-insensitive coverage)
+*.pdf
+*.PDF
+*.csv
+*.CSV
+*.qif
+*.QIF
+*.png
+*.jpg
+*.jpeg
+*.tmp
+*.bak
+
+# Local secrets or config overrides
+.env
+*.env
+accounts.json
+config.toml
+*.key
+*.pem
