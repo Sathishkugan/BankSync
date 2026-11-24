@@ -1,0 +1,279 @@
+import re
+from datetime import datetime
+from decimal import Decimal
+
+CIMB_TEMPLATE_RULES = {
+    "DUITNOW TO ACCOUNT": "memo_then_payee",
+    "I-FUNDS TR FROM SA": "memo_then_payee",
+    "I-FUNDS TR TO SA": "payee_then_memo",
+    "I-PAYMENT": "payee_until_ref",
+}
+
+CIMB_FALLBACK_MEMO_LABELS = {
+    "FUND TRANSFER", "FUNDS TRANSFER", "TRANSFER",
+    "INSTANT TRANSFER", "IBG TRANSFER", "PAYMENT",
+}
+
+
+def _is_cimb_ref_token(text):
+    s = text.strip()
+    return len(s) >= 10 and s.isalnum() and any(c.isdigit() for c in s)
+
+
+def _split_cimb_payee_memo(lines):
+    if not lines:
+        return "", ""
+    if len(lines) == 1:
+        return lines[0], ""
+
+    tx_type = lines[0].upper().strip()
+    rule = CIMB_TEMPLATE_RULES.get(tx_type)
+
+    if rule == "memo_then_payee":
+        if len(lines) == 2:
+            return lines[1], lines[0]
+        memo_parts = [lines[0], lines[1]]
+        payee_parts = []
+        for line in lines[2:]:
+            if _is_cimb_ref_token(line):
+                memo_parts.append(line)
+            else:
+                payee_parts.append(line)
+        return " ".join(payee_parts) or lines[2], " ".join(memo_parts)
+
+    if rule == "payee_then_memo":
+        payee = lines[1]
+        memo = " ".join([lines[0]] + lines[2:])
+        return payee, memo
+
+    if rule == "payee_until_ref":
+        memo_parts = [lines[0]]
+        payee_parts = []
+        for line in lines[1:]:
+            if _is_cimb_ref_token(line):
+                memo_parts.append(line)
+            else:
+                payee_parts.append(line)
+        return " ".join(payee_parts) or lines[1], " ".join(memo_parts)
+
+    print(f"Info: Unmapped CIMB template '{tx_type}' — using fallback split.")
+    memo_parts = [lines[0]]
+    payee_parts = []
+    for line in lines[1:]:
+        if line.upper() in CIMB_FALLBACK_MEMO_LABELS or _is_cimb_ref_token(line):
+            memo_parts.append(line)
+        else:
+            payee_parts.append(line)
+
+    if not payee_parts:
+        payee_parts.append(memo_parts.pop(1) if len(memo_parts) > 1 else memo_parts.pop(0))
+
+    return " ".join(payee_parts), " ".join(memo_parts)
+
+
+def parse_cimb(pdf):
+    print("Parsing CIMB via text flow + balance-delta sign resolution...")
+    transactions = []
+    current_tx = None
+
+    date_pattern = re.compile(r'^(\d{2}/\d{2}/\d{4})\s*(.*)$')
+    triple_amt_re = re.compile(
+        r'^(?:(.*?)\s+)?(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$'
+    )
+    pair_amt_re = re.compile(
+        r'^(?:(.*?)\s+)?(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$'
+    )
+    single_amt_re = re.compile(r'(-?[\d,]+\.\d{2})\s*$')
+    page_num_re = re.compile(r'^(?:page|muka\s+surat)\s+\d+', re.IGNORECASE)
+
+    page_footer_triggers = [
+        "PROTECTEDBYPIDM", "DILINDUNGIOLEHPIDM",
+        "CIMBBANKBERHAD", "CIMBISLAMIC",
+        "PLEASENOTE", "SILASEMAK", "PERHATIAN",
+    ]
+    header_noise = [
+        "TARIKH", "DISKRIPSI", "NO.RUJUKAN", "PENGELUARAN",
+        "SIMPANAN", "CUKAI", "BAKI", "BALANCEBROUGHTFORWARD",
+    ]
+
+    opening_balance = None
+    closing_balance = None
+    statement_ended = False
+    saw_tx_zone = False
+
+    def _extract_amounts(text_str):
+        m3 = triple_amt_re.match(text_str)
+        if m3:
+            return (
+                (m3.group(1) or "").strip(),
+                Decimal(m3.group(2).replace(",", "")),
+                Decimal(m3.group(3).replace(",", "")),
+                Decimal(m3.group(4).replace(",", "")),
+            )
+        m2 = pair_amt_re.match(text_str)
+        if m2:
+            return (
+                (m2.group(1) or "").strip(),
+                Decimal(m2.group(2).replace(",", "")),
+                Decimal("0.00"),
+                Decimal(m2.group(3).replace(",", "")),
+            )
+        return None
+
+    for page in pdf.pages:
+        if statement_ended:
+            break
+
+        text = page.extract_text() or ""
+        in_tx_zone = False
+
+        for line in text.split('\n'):
+            line = line.strip()
+            if not line:
+                continue
+
+            compact = line.upper().replace(" ", "")
+
+            if not in_tx_zone:
+                if ("DATE" in compact and "BALANCE" in compact) or (
+                    "TARIKH" in compact and "BAKI" in compact
+                ):
+                    in_tx_zone = True
+                    saw_tx_zone = True
+                    continue
+                if "OPENINGBALANCE" in compact:
+                    in_tx_zone = True
+                    saw_tx_zone = True
+                else:
+                    continue
+
+            if "CLOSINGBALANCE" in compact or "BAKIPENUTUP" in compact:
+                if current_tx:
+                    transactions.append(current_tx)
+                    current_tx = None
+                m = single_amt_re.search(line)
+                if m:
+                    closing_balance = Decimal(m.group(1).replace(",", ""))
+                statement_ended = True
+                break
+
+            if page_num_re.match(line) or any(t in compact for t in page_footer_triggers):
+                in_tx_zone = False
+                continue
+
+            if "OPENINGBALANCE" in compact:
+                if opening_balance is None:
+                    m = single_amt_re.search(line)
+                    if m:
+                        opening_balance = Decimal(m.group(1).replace(",", ""))
+                continue
+
+            if compact.replace("(MYR)", "") == "" or (
+                not date_pattern.match(line)
+                and sum(1 for h in header_noise if h in compact) >= 2
+            ):
+                continue
+
+            date_match = date_pattern.match(line)
+            if date_match:
+                if current_tx:
+                    transactions.append(current_tx)
+
+                raw_date = date_match.group(1)
+                rest = date_match.group(2).strip()
+
+                current_tx = {
+                    "Date": raw_date,
+                    "desc_lines": [],
+                    "amount": None,
+                    "tax": Decimal("0.00"),
+                    "balance": None,
+                }
+
+                parsed_amts = _extract_amounts(rest)
+                if parsed_amts:
+                    desc_part, amt, tax, bal = parsed_amts
+                    if desc_part:
+                        current_tx["desc_lines"].append(desc_part)
+                    current_tx["amount"] = amt
+                    current_tx["tax"] = tax
+                    current_tx["balance"] = bal
+                elif rest:
+                    current_tx["desc_lines"].append(rest)
+
+            elif current_tx:
+                if current_tx["balance"] is None:
+                    parsed_amts = _extract_amounts(line)
+                    if parsed_amts:
+                        desc_part, amt, tax, bal = parsed_amts
+                        if desc_part:
+                            current_tx["desc_lines"].append(desc_part)
+                        current_tx["amount"] = amt
+                        current_tx["tax"] = tax
+                        current_tx["balance"] = bal
+                        continue
+                current_tx["desc_lines"].append(line)
+
+    if current_tx:
+        transactions.append(current_tx)
+
+    if not transactions:
+        if (
+            saw_tx_zone
+            and opening_balance is not None
+            and closing_balance is not None
+            and opening_balance == closing_balance
+        ):
+            print("Verified empty CIMB statement (0 transactions).")
+            return []
+        raise ValueError(
+            f"Extracted 0 transactions from CIMB and could not verify empty statement "
+            f"(saw_zone={saw_tx_zone}, open={opening_balance}, close={closing_balance})."
+        )
+
+    if opening_balance is None:
+        raise ValueError("Could not detect CIMB OPENING BALANCE to resolve transaction signs.")
+
+    prev_balance = opening_balance
+    final_data = []
+
+    for tx in transactions:
+        if tx["amount"] is None or tx["balance"] is None:
+            raise ValueError(f"Missing amount/balance for CIMB transaction: {tx}")
+
+        delta = tx["balance"] - prev_balance
+        amt = tx["amount"]
+        tax = tx["tax"]
+
+        if delta == amt - tax:
+            signed_amount = delta
+        elif delta == -(amt + tax):
+            signed_amount = delta
+        elif amt == Decimal("0.00") and delta == Decimal("0.00"):
+            signed_amount = Decimal("0.00")
+        else:
+            raise ValueError(
+                f"CIMB balance mismatch on {tx['Date']} ({tx['desc_lines']}): "
+                f"prev={prev_balance}, amt={amt}, tax={tax}, curr={tx['balance']}, delta={delta}"
+            )
+
+        prev_balance = tx["balance"]
+        payee, memo = _split_cimb_payee_memo(tx["desc_lines"])
+        if tax != Decimal("0.00"):
+            memo = f"{memo} (Tax: {tax:.2f})".strip()
+
+        iso_date = datetime.strptime(tx["Date"], "%d/%m/%Y").strftime("%Y-%m-%d")
+
+        final_data.append({
+            "Date": iso_date,
+            "Payee": payee,
+            "Memo": memo,
+            "Amount": f"{signed_amount:.2f}",
+        })
+
+    if closing_balance is not None and prev_balance != closing_balance:
+        raise ValueError(
+            f"CIMB closing balance checksum failed: computed={prev_balance}, printed={closing_balance}"
+        )
+
+    return final_data

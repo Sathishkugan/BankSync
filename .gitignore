@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .vscode/
+.debug_output/
 
 # Sensitive data directories
 test_files/
