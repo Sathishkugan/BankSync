@@ -1,13 +1,17 @@
-import pdfplumber
-import pandas as pd
 import argparse
-import sys
-import keyring
+import csv
 import re
-from pathlib import Path
+import sys
+from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
+
+import keyring
+import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
 from pdfplumber.utils.exceptions import PdfminerException
+
+CSV_COLUMNS = ("Date", "Payee", "Memo", "Amount")
 
 # --- 1. Extraction Functions ---
 
@@ -145,7 +149,7 @@ def _parse_maybank_layout(pdf, label="Maybank"):
         )
         if saw_no_tx_notice or (saw_tx_zone and zero_totals):
             print(f"Verified empty {label} statement (0 transactions).")
-            return pd.DataFrame(columns=["Date", "Payee", "Memo", "Amount"])
+            return []
         raise ValueError(
             f"Extracted 0 transactions from {label} and could not confirm an empty statement "
             f"(saw_zone={saw_tx_zone}, totals={summary_totals}). Check PDF layout."
@@ -172,7 +176,7 @@ def _parse_maybank_layout(pdf, label="Maybank"):
             "Amount": tx["Amount"],
         })
 
-    return pd.DataFrame(final_data, columns=["Date", "Payee", "Memo", "Amount"])
+    return final_data
 
 def parse_maybank(pdf):
     return _parse_maybank_layout(pdf, label="Maybank Main")
@@ -412,7 +416,7 @@ def parse_cimb(pdf):
             and opening_balance == closing_balance
         ):
             print("Verified empty CIMB statement (0 transactions).")
-            return pd.DataFrame(columns=["Date", "Payee", "Memo", "Amount"])
+            return []
         raise ValueError(
             f"Extracted 0 transactions from CIMB and could not verify empty statement "
             f"(saw_zone={saw_tx_zone}, open={opening_balance}, close={closing_balance})."
@@ -450,8 +454,10 @@ def parse_cimb(pdf):
         if tax != Decimal("0.00"):
             memo = f"{memo} (Tax: {tax:.2f})".strip()
 
+        iso_date = datetime.strptime(tx["Date"], "%d/%m/%Y").strftime("%Y-%m-%d")
+
         final_data.append({
-            "Date": tx["Date"],
+            "Date": iso_date,
             "Payee": payee,
             "Memo": memo,
             "Amount": f"{signed_amount:.2f}",
@@ -462,17 +468,15 @@ def parse_cimb(pdf):
             f"CIMB closing balance checksum failed: computed={prev_balance}, printed={closing_balance}"
         )
 
-    df = pd.DataFrame(final_data, columns=["Date", "Payee", "Memo", "Amount"])
-    df["Date"] = pd.to_datetime(df["Date"], format="%d/%m/%Y").dt.strftime("%Y-%m-%d")
-    return df
+    return final_data
 
 def parse_gxbank(pdf):
     print("Parsing GXBank...")
-    return pd.DataFrame(columns=["Date", "Payee", "Memo", "Amount"])
+    return []
 
 def parse_tng(pdf):
     print("Parsing Touch 'n Go eWallet...")
-    return pd.DataFrame(columns=["Date", "Payee", "Memo", "Amount"])
+    return []
 
 # Leading filename character -> bank type (case-insensitive)
 PREFIX_MAP = {
@@ -538,13 +542,17 @@ def process_statement(pdf_path, output_dir, bank_override=None):
     unlocked_pdf = _open_pdf(path, bank_type)
 
     try:
-        df = parser_fn(unlocked_pdf)
-        if df.empty:
+        rows = parser_fn(unlocked_pdf)
+        if not rows:
             print(f"Skipping CSV output for verified empty statement: {path.name}")
             return
 
         output_file = out_path / f"{path.stem}_{bank_type}.csv"
-        df.to_csv(output_file, index=False)
+        with open(output_file, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+
         print(f"Successfully generated {output_file}")
     finally:
         unlocked_pdf.close()
