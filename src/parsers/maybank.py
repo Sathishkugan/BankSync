@@ -1,4 +1,21 @@
 import re
+from decimal import Decimal
+
+ZERO = Decimal("0.00")
+
+
+def _parse_signed_decimal(raw_str):
+    s = raw_str.strip().replace(",", "")
+    if s.endswith("-"):
+        s = f"-{s[:-1]}"
+    elif s.endswith("+"):
+        s = s[:-1]
+    if s.startswith("."):
+        s = f"0{s}"
+    elif s.startswith("-."):
+        s = f"-0{s[1:]}"
+    val = Decimal(s)
+    return ZERO if val == ZERO else val
 
 
 def _normalize_date(raw_date, stmt_year, stmt_month):
@@ -17,16 +34,24 @@ def _normalize_date(raw_date, stmt_year, stmt_month):
 
 
 def _parse_maybank_layout(pdf, label="Maybank"):
-    print(f"Parsing {label} via text flow (Zoned Extraction)...")
+    print(f"Parsing {label} via text flow (Zoned Extraction + Decimal Checksums)...")
     transactions = []
     current_tx = None
 
     tx_line_pattern = re.compile(
-        r'^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(.*?)\s+([\d,]*\.\d{2})\s*([+-])\s+([\d,]*\.\d{2}[+-]?)$'
+        r'^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(.*?)\s+([\d,]*\.\d{2})\s*([+-])\s+(-?[\d,]*\.\d{2}[+-]?)$'
     )
     header_date_pattern = re.compile(r'\b(\d{2})/(\d{2})/(\d{2,4})\b')
+    beginning_bal_pattern = re.compile(
+        r'(?:BEGINNING\s+BALANCE|BAKI\s+AWAL)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)',
+        re.IGNORECASE,
+    )
+    ending_bal_pattern = re.compile(
+        r'(?:ENDING\s+BALANCE|BAKI\s+AKHIR)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)',
+        re.IGNORECASE,
+    )
     summary_total_pattern = re.compile(
-        r'(?:TOTAL|JUMLAH)\s+(CREDIT|KREDIT|DEBIT)\s*:?\s*([\d,]*\.\d{2})',
+        r'(?:TOTAL|JUMLAH)\s+(CREDIT|KREDIT|DEBIT)\s*:?\s*(?:RM\s*)?([\d,]*\.\d{2})',
         re.IGNORECASE,
     )
 
@@ -41,13 +66,15 @@ def _parse_maybank_layout(pdf, label="Maybank"):
 
     stmt_year = None
     stmt_month = None
+    beginning_balance = None
+    ending_balance = None
     statement_ended = False
     saw_tx_zone = False
     saw_no_tx_notice = False
     summary_totals = {}
 
     for page_idx, page in enumerate(pdf.pages):
-        if statement_ended and len(summary_totals) >= 2:
+        if statement_ended and len(summary_totals) >= 2 and ending_balance is not None:
             break
 
         text = page.extract_text() or ""
@@ -65,7 +92,12 @@ def _parse_maybank_layout(pdf, label="Maybank"):
 
             for match in summary_total_pattern.finditer(line):
                 kind = "CREDIT" if match.group(1).upper() in ("CREDIT", "KREDIT") else "DEBIT"
-                summary_totals[kind] = float(match.group(2).replace(",", ""))
+                summary_totals[kind] = _parse_signed_decimal(match.group(2))
+
+            if ending_balance is None:
+                eb_match = ending_bal_pattern.search(line)
+                if eb_match:
+                    ending_balance = _parse_signed_decimal(eb_match.group(1))
 
             if statement_ended:
                 continue
@@ -96,6 +128,10 @@ def _parse_maybank_layout(pdf, label="Maybank"):
                 continue
 
             if any(ignore in compact_line for ignore in ignore_inside_zone):
+                if beginning_balance is None:
+                    bb_match = beginning_bal_pattern.search(line)
+                    if bb_match:
+                        beginning_balance = _parse_signed_decimal(bb_match.group(1))
                 continue
 
             tx_match = tx_line_pattern.match(line)
@@ -105,17 +141,14 @@ def _parse_maybank_layout(pdf, label="Maybank"):
 
                 raw_date = tx_match.group(1)
                 first_desc_line = tx_match.group(2).strip()
-                raw_amt = tx_match.group(3).replace(",", "")
-                sign = tx_match.group(4)
-
-                if raw_amt.startswith("."):
-                    raw_amt = f"0{raw_amt}"
-                clean_amount = f"-{raw_amt}" if sign == "-" else raw_amt
+                amount = _parse_signed_decimal(f"{tx_match.group(3)}{tx_match.group(4)}")
+                balance = _parse_signed_decimal(tx_match.group(5))
 
                 current_tx = {
                     "Date": _normalize_date(raw_date, stmt_year, stmt_month),
                     "desc_lines": [first_desc_line],
-                    "Amount": clean_amount,
+                    "amount": amount,
+                    "balance": balance,
                 }
 
             elif current_tx:
@@ -124,17 +157,68 @@ def _parse_maybank_layout(pdf, label="Maybank"):
     if current_tx:
         transactions.append(current_tx)
 
+    # Empty statement verification
     if not transactions:
         zero_totals = (
-            summary_totals.get("CREDIT") == 0.0
-            and summary_totals.get("DEBIT") == 0.0
+            summary_totals.get("CREDIT") == ZERO
+            and summary_totals.get("DEBIT") == ZERO
         )
         if saw_no_tx_notice or (saw_tx_zone and zero_totals):
+            if (
+                beginning_balance is not None
+                and ending_balance is not None
+                and beginning_balance != ending_balance
+            ):
+                raise ValueError(
+                    f"{label} empty-statement balance mismatch: "
+                    f"beginning={beginning_balance:.2f}, ending={ending_balance:.2f}"
+                )
             print(f"Verified empty {label} statement (0 transactions).")
             return []
         raise ValueError(
             f"Extracted 0 transactions from {label} and could not confirm an empty statement "
             f"(saw_zone={saw_tx_zone}, totals={summary_totals}). Check PDF layout."
+        )
+
+    # 1. Row-by-row running balance verification
+    prev_balance = beginning_balance
+    for idx, tx in enumerate(transactions, start=1):
+        if prev_balance is not None:
+            expected_balance = prev_balance + tx["amount"]
+            if expected_balance != tx["balance"]:
+                raise ValueError(
+                    f"{label} running balance mismatch at row {idx} ({tx['Date']}): "
+                    f"prev={prev_balance:.2f}, amt={tx['amount']:.2f}, "
+                    f"expected={expected_balance:.2f}, printed={tx['balance']:.2f}"
+                )
+        prev_balance = tx["balance"]
+
+    # 2. Statement-level checksums (ending balance + total credit/debit)
+    if not summary_totals and ending_balance is None:
+        raise ValueError(
+            f"{label} checksum verification failed: could not detect "
+            f"ENDING BALANCE or TOTAL CREDIT/DEBIT summary lines."
+        )
+
+    if ending_balance is not None and prev_balance != ending_balance:
+        raise ValueError(
+            f"{label} ending balance checksum failed: "
+            f"computed={prev_balance:.2f}, printed={ending_balance:.2f}"
+        )
+
+    computed_credit = sum((tx["amount"] for tx in transactions if tx["amount"] > ZERO), ZERO)
+    computed_debit = sum((-tx["amount"] for tx in transactions if tx["amount"] < ZERO), ZERO)
+
+    if "CREDIT" in summary_totals and computed_credit != summary_totals["CREDIT"]:
+        raise ValueError(
+            f"{label} TOTAL CREDIT checksum failed: "
+            f"computed={computed_credit:.2f}, printed={summary_totals['CREDIT']:.2f}"
+        )
+
+    if "DEBIT" in summary_totals and computed_debit != summary_totals["DEBIT"]:
+        raise ValueError(
+            f"{label} TOTAL DEBIT checksum failed: "
+            f"computed={computed_debit:.2f}, printed={summary_totals['DEBIT']:.2f}"
         )
 
     final_data = []
@@ -155,7 +239,7 @@ def _parse_maybank_layout(pdf, label="Maybank"):
             "Date": tx["Date"],
             "Payee": payee,
             "Memo": memo,
-            "Amount": tx["Amount"],
+            "Amount": f"{tx['amount']:.2f}",
         })
 
     return final_data
