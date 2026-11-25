@@ -1,7 +1,10 @@
 import argparse
 import csv
 import logging
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import keyring
@@ -59,14 +62,52 @@ def _open_pdf(path, bank_type):
         raise ValueError(f"Incorrect keyring password for '{bank_type}' on {masked_name}")
 
 
+def _write_csv_atomic(output_file, rows):
+    out_dir = output_file.parent
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=out_dir,
+            prefix=f".{output_file.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            writer = csv.DictWriter(tmp_file, fieldnames=CSV_COLUMNS, lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+
+        os.replace(tmp_path, output_file)
+        if os.name == "posix":
+            os.chmod(output_file, 0o600)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def process_statement(pdf_path, output_dir, bank_override=None):
+    if os.name == "posix":
+        os.umask(0o077)
+
     path = Path(pdf_path)
     masked_name = safe_filename(path)
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {masked_name}")
 
     out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    out_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix" and (stat.S_IMODE(out_path.stat().st_mode) & 0o077):
+        logger.warning(
+            "Output directory has permissions broader than 0700; consider running 'chmod 700' on it."
+        )
 
     prefix = path.name[:1].lower()
     bank_type = bank_override or PREFIX_MAP.get(prefix)
@@ -91,11 +132,7 @@ def process_statement(pdf_path, output_dir, bank_override=None):
             return
 
         output_file = out_path / f"{path.stem}_{bank_type}.csv"
-        with open(output_file, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(rows)
-
+        _write_csv_atomic(output_file, rows)
         logger.info("Generated %s (%d transactions)", safe_filename(output_file), len(rows))
     finally:
         unlocked_pdf.close()
