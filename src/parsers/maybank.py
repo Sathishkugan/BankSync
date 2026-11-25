@@ -1,6 +1,10 @@
+import logging
 import re
 from decimal import Decimal
 
+from log_config import pii_detail
+
+logger = logging.getLogger("banksync.parsers.maybank")
 ZERO = Decimal("0.00")
 
 
@@ -34,7 +38,7 @@ def _normalize_date(raw_date, stmt_year, stmt_month):
 
 
 def _parse_maybank_layout(pdf, label="Maybank"):
-    print(f"Parsing {label} via text flow (Zoned Extraction + Decimal Checksums)...")
+    logger.info("Parsing %s via zoned text flow + Decimal checksums", label)
     transactions = []
     current_tx = None
 
@@ -169,15 +173,18 @@ def _parse_maybank_layout(pdf, label="Maybank"):
                 and ending_balance is not None
                 and beginning_balance != ending_balance
             ):
+                detail = f"beginning={beginning_balance:.2f}, ending={ending_balance:.2f}"
                 raise ValueError(
-                    f"{label} empty-statement balance mismatch: "
-                    f"beginning={beginning_balance:.2f}, ending={ending_balance:.2f}"
+                    f"{label} empty-statement balance mismatch{pii_detail(detail)}"
                 )
-            print(f"Verified empty {label} statement (0 transactions).")
+            logger.info("Verified empty %s statement (0 transactions)", label)
             return []
+
+        detail = f"totals={summary_totals}"
         raise ValueError(
             f"Extracted 0 transactions from {label} and could not confirm an empty statement "
-            f"(saw_zone={saw_tx_zone}, totals={summary_totals}). Check PDF layout."
+            f"(saw_zone={saw_tx_zone}, summary_keys={sorted(summary_totals.keys())})"
+            f"{pii_detail(detail)}"
         )
 
     # 1. Row-by-row running balance verification
@@ -186,14 +193,17 @@ def _parse_maybank_layout(pdf, label="Maybank"):
         if prev_balance is not None:
             expected_balance = prev_balance + tx["amount"]
             if expected_balance != tx["balance"]:
-                raise ValueError(
-                    f"{label} running balance mismatch at row {idx} ({tx['Date']}): "
+                detail = (
                     f"prev={prev_balance:.2f}, amt={tx['amount']:.2f}, "
                     f"expected={expected_balance:.2f}, printed={tx['balance']:.2f}"
                 )
+                raise ValueError(
+                    f"{label} running balance mismatch at row {idx} ({tx['Date']})"
+                    f"{pii_detail(detail)}"
+                )
         prev_balance = tx["balance"]
 
-    # 2. Statement-level checksums (ending balance + total credit/debit)
+    # 2. Statement-level checksums
     if not summary_totals and ending_balance is None:
         raise ValueError(
             f"{label} checksum verification failed: could not detect "
@@ -201,25 +211,32 @@ def _parse_maybank_layout(pdf, label="Maybank"):
         )
 
     if ending_balance is not None and prev_balance != ending_balance:
+        detail = f"computed={prev_balance:.2f}, printed={ending_balance:.2f}"
         raise ValueError(
-            f"{label} ending balance checksum failed: "
-            f"computed={prev_balance:.2f}, printed={ending_balance:.2f}"
+            f"{label} ending balance checksum failed{pii_detail(detail)}"
         )
 
     computed_credit = sum((tx["amount"] for tx in transactions if tx["amount"] > ZERO), ZERO)
     computed_debit = sum((-tx["amount"] for tx in transactions if tx["amount"] < ZERO), ZERO)
 
     if "CREDIT" in summary_totals and computed_credit != summary_totals["CREDIT"]:
+        detail = f"computed={computed_credit:.2f}, printed={summary_totals['CREDIT']:.2f}"
         raise ValueError(
-            f"{label} TOTAL CREDIT checksum failed: "
-            f"computed={computed_credit:.2f}, printed={summary_totals['CREDIT']:.2f}"
+            f"{label} TOTAL CREDIT checksum failed{pii_detail(detail)}"
         )
 
     if "DEBIT" in summary_totals and computed_debit != summary_totals["DEBIT"]:
+        detail = f"computed={computed_debit:.2f}, printed={summary_totals['DEBIT']:.2f}"
         raise ValueError(
-            f"{label} TOTAL DEBIT checksum failed: "
-            f"computed={computed_debit:.2f}, printed={summary_totals['DEBIT']:.2f}"
+            f"{label} TOTAL DEBIT checksum failed{pii_detail(detail)}"
         )
+
+    logger.debug(
+        "%s checksums passed (%d transactions across %d pages)",
+        label,
+        len(transactions),
+        len(pdf.pages),
+    )
 
     final_data = []
     for tx in transactions:

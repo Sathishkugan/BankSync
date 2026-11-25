@@ -1,6 +1,11 @@
+import logging
 import re
 from datetime import datetime
 from decimal import Decimal
+
+from log_config import pii_detail
+
+logger = logging.getLogger("banksync.parsers.cimb")
 
 CIMB_TEMPLATE_RULES = {
     "DUITNOW TO ACCOUNT": "memo_then_payee",
@@ -20,7 +25,7 @@ def _is_cimb_ref_token(text):
     return len(s) >= 10 and s.isalnum() and any(c.isdigit() for c in s)
 
 
-def _split_cimb_payee_memo(lines):
+def _split_cimb_payee_memo(lines, row_idx, tx_date):
     if not lines:
         return "", ""
     if len(lines) == 1:
@@ -56,7 +61,12 @@ def _split_cimb_payee_memo(lines):
                 payee_parts.append(line)
         return " ".join(payee_parts) or lines[1], " ".join(memo_parts)
 
-    print(f"Info: Unmapped CIMB template '{tx_type}' — using fallback split.")
+    logger.warning(
+        "Unmapped CIMB template at row %d (%s) — using fallback split%s",
+        row_idx,
+        tx_date,
+        pii_detail(f"tx_type={tx_type!r}"),
+    )
     memo_parts = [lines[0]]
     payee_parts = []
     for line in lines[1:]:
@@ -72,7 +82,7 @@ def _split_cimb_payee_memo(lines):
 
 
 def parse_cimb(pdf):
-    print("Parsing CIMB via text flow + balance-delta sign resolution...")
+    logger.info("Parsing CIMB via text flow + balance-delta sign resolution")
     transactions = []
     current_tx = None
 
@@ -224,11 +234,13 @@ def parse_cimb(pdf):
             and closing_balance is not None
             and opening_balance == closing_balance
         ):
-            print("Verified empty CIMB statement (0 transactions).")
+            logger.info("Verified empty CIMB statement (0 transactions)")
             return []
+        detail = f"open={opening_balance}, close={closing_balance}"
         raise ValueError(
             f"Extracted 0 transactions from CIMB and could not verify empty statement "
-            f"(saw_zone={saw_tx_zone}, open={opening_balance}, close={closing_balance})."
+            f"(saw_zone={saw_tx_zone}, has_open={opening_balance is not None}, "
+            f"has_close={closing_balance is not None}){pii_detail(detail)}"
         )
 
     if opening_balance is None:
@@ -237,9 +249,13 @@ def parse_cimb(pdf):
     prev_balance = opening_balance
     final_data = []
 
-    for tx in transactions:
+    for idx, tx in enumerate(transactions, start=1):
         if tx["amount"] is None or tx["balance"] is None:
-            raise ValueError(f"Missing amount/balance for CIMB transaction: {tx}")
+            detail = f"desc_lines={tx['desc_lines']!r}"
+            raise ValueError(
+                f"Missing amount/balance for CIMB transaction at row {idx} ({tx['Date']})"
+                f"{pii_detail(detail)}"
+            )
 
         delta = tx["balance"] - prev_balance
         amt = tx["amount"]
@@ -252,17 +268,19 @@ def parse_cimb(pdf):
         elif amt == Decimal("0.00") and delta == Decimal("0.00"):
             signed_amount = Decimal("0.00")
         else:
+            detail = (
+                f"desc={tx['desc_lines']!r}, prev={prev_balance:.2f}, amt={amt:.2f}, "
+                f"tax={tax:.2f}, curr={tx['balance']:.2f}, delta={delta:.2f}"
+            )
             raise ValueError(
-                f"CIMB balance mismatch on {tx['Date']} ({tx['desc_lines']}): "
-                f"prev={prev_balance}, amt={amt}, tax={tax}, curr={tx['balance']}, delta={delta}"
+                f"CIMB balance mismatch at row {idx} ({tx['Date']}){pii_detail(detail)}"
             )
 
         prev_balance = tx["balance"]
-        payee, memo = _split_cimb_payee_memo(tx["desc_lines"])
+        iso_date = datetime.strptime(tx["Date"], "%d/%m/%Y").strftime("%Y-%m-%d")
+        payee, memo = _split_cimb_payee_memo(tx["desc_lines"], idx, iso_date)
         if tax != Decimal("0.00"):
             memo = f"{memo} (Tax: {tax:.2f})".strip()
-
-        iso_date = datetime.strptime(tx["Date"], "%d/%m/%Y").strftime("%Y-%m-%d")
 
         final_data.append({
             "Date": iso_date,
@@ -272,8 +290,14 @@ def parse_cimb(pdf):
         })
 
     if closing_balance is not None and prev_balance != closing_balance:
+        detail = f"computed={prev_balance:.2f}, printed={closing_balance:.2f}"
         raise ValueError(
-            f"CIMB closing balance checksum failed: computed={prev_balance}, printed={closing_balance}"
+            f"CIMB closing balance checksum failed{pii_detail(detail)}"
         )
 
+    logger.debug(
+        "CIMB checksums passed (%d transactions across %d pages)",
+        len(final_data),
+        len(pdf.pages),
+    )
     return final_data

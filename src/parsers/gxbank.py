@@ -1,3 +1,8 @@
+import logging
+
+logger = logging.getLogger("banksync.parsers.gxbank")
+
+
 def parse_gxbank(pdf):
-    print("Parsing GXBank...")
+    logger.info("Parsing GXBank (not yet implemented)")
     return []
