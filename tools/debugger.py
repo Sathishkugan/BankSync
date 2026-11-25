@@ -18,18 +18,21 @@ import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
 from pdfplumber.utils.exceptions import PdfminerException
 
-VALID_BANKS = ("maybank", "mae", "cimb", "gxbank", "tng")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEBUG_DIR = REPO_ROOT / ".debug_output"
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from config import load_config
+from parsers import BANK_REGISTRY
 
 
-def _open_pdf(path, bank_type):
+def _open_pdf(path, bank_type, keyring_service):
     try:
         return pdfplumber.open(path)
     except (PDFPasswordIncorrect, PdfminerException):
         pass
 
-    pwd = keyring.get_password("banksync", bank_type)
+    pwd = keyring.get_password(keyring_service, bank_type)
     if not pwd:
         raise ValueError(
             f"{path.name} is encrypted, but no keyring entry exists for '{bank_type}'."
@@ -53,7 +56,7 @@ def inspect_pdf(pdf_path, bank_type, page_num, render_image, keep_files):
         file=sys.stderr,
     )
 
-    pdf = _open_pdf(path, bank_type)
+    pdf = _open_pdf(path, bank_type, load_config()["keyring_service"])
     created_debug_dir = False
 
     try:
@@ -93,7 +96,7 @@ def inspect_pdf(pdf_path, bank_type, page_num, render_image, keep_files):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Hardened BankSync PDF layout debugger")
     parser.add_argument("input_pdf", help="Path to PDF statement")
-    parser.add_argument("bank", choices=VALID_BANKS, help="Bank type for keyring lookup")
+    parser.add_argument("bank", choices=list(BANK_REGISTRY.keys()), help="Bank type for keyring lookup")
     parser.add_argument("--page", type=int, default=1, help="1-based page number (default: 1)")
     parser.add_argument("--image", action="store_true", help="Render 0600 tablefinder PNG")
     parser.add_argument(

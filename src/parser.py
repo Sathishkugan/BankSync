@@ -12,48 +12,27 @@ import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
 from pdfplumber.utils.exceptions import PdfminerException
 
+from config import load_config, resolve_bank_type
 from log_config import configure_logging, is_debug_pii, safe_filename
-from parsers import (
-    parse_cimb,
-    parse_gxbank,
-    parse_mae,
-    parse_maybank,
-    parse_tng,
-)
+from parsers import BANK_REGISTRY
 
 logger = logging.getLogger("banksync.cli")
 
 CSV_COLUMNS = ("Date", "Payee", "Memo", "Amount")
 
-PREFIX_MAP = {
-    "1": "maybank",
-    "0": "mae",
-    "t": "tng",
-    "e": "cimb",
-    "8": "gxbank",
-}
 
-PARSERS = {
-    "maybank": parse_maybank,
-    "mae": parse_mae,
-    "cimb": parse_cimb,
-    "gxbank": parse_gxbank,
-    "tng": parse_tng,
-}
-
-
-def _open_pdf(path, bank_type):
+def _open_pdf(path, bank_type, keyring_service):
     masked_name = safe_filename(path)
     try:
         return pdfplumber.open(path)
     except (PDFPasswordIncorrect, PdfminerException):
         logger.debug("PDF %s appears encrypted; querying keyring for '%s'", masked_name, bank_type)
 
-    pwd = keyring.get_password("banksync", bank_type)
+    pwd = keyring.get_password(keyring_service, bank_type)
     if not pwd:
         raise ValueError(
             f"{masked_name} is encrypted, but no keyring password found for '{bank_type}'. "
-            f"Run: keyring set banksync {bank_type}"
+            f"Run: keyring set {keyring_service} {bank_type}"
         )
 
     try:
@@ -93,7 +72,7 @@ def _write_csv_atomic(output_file, rows):
         raise
 
 
-def process_statement(pdf_path, output_dir, bank_override=None):
+def process_statement(pdf_path, output_dir, bank_override=None, config_path=None):
     if os.name == "posix":
         os.umask(0o077)
 
@@ -109,24 +88,21 @@ def process_statement(pdf_path, output_dir, bank_override=None):
             "Output directory has permissions broader than 0700; consider running 'chmod 700' on it."
         )
 
-    prefix = path.name[:1].lower()
-    bank_type = bank_override or PREFIX_MAP.get(prefix)
+    cfg = load_config(config_path)
+    bank_type = resolve_bank_type(path.name, cfg["prefixes"], bank_override=bank_override)
 
     if not bank_type:
         raise ValueError(
-            f"Unrecognized filename prefix '{prefix}' for {masked_name}. "
-            f"Expected one of {list(PREFIX_MAP.keys())} or pass --bank."
+            f"Unrecognized filename prefix for {masked_name}. "
+            f"Configure [routing.prefixes] in config.toml or pass --bank."
         )
 
-    parser_fn = PARSERS.get(bank_type)
-    if parser_fn is None:
-        raise ValueError(f"No parser registered for bank: {bank_type}")
-
-    logger.debug("Routing %s -> bank='%s'", masked_name, bank_type)
-    unlocked_pdf = _open_pdf(path, bank_type)
+    entry = BANK_REGISTRY[bank_type]
+    logger.debug("Routing %s -> bank='%s' (%s)", masked_name, bank_type, entry["label"])
+    unlocked_pdf = _open_pdf(path, bank_type, cfg["keyring_service"])
 
     try:
-        rows = parser_fn(unlocked_pdf)
+        rows = entry["parser"](unlocked_pdf, label=entry["label"])
         if not rows:
             logger.info("Skipping CSV output for verified empty statement: %s", masked_name)
             return
@@ -142,7 +118,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Bank Statement PDF to CSV Converter")
     parser.add_argument("input_pdf", help="Path to the downloaded bank PDF")
     parser.add_argument("output_dir", help="Directory to save the resulting CSV")
-    parser.add_argument("--bank", choices=list(PARSERS.keys()), help="Optional bank override")
+    parser.add_argument("--bank", choices=list(BANK_REGISTRY.keys()), help="Optional bank override")
+    parser.add_argument("--config", help="Optional path to custom TOML config file")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable PII-safe debug logs")
     parser.add_argument(
         "--debug-pii",
@@ -154,7 +131,12 @@ if __name__ == "__main__":
     configure_logging(verbose=args.verbose, debug_pii=args.debug_pii)
 
     try:
-        process_statement(args.input_pdf, args.output_dir, bank_override=args.bank)
+        process_statement(
+            args.input_pdf,
+            args.output_dir,
+            bank_override=args.bank,
+            config_path=args.config,
+        )
     except (ValueError, FileNotFoundError) as e:
         logger.error("%s", e)
         sys.exit(1)

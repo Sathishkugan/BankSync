@@ -37,7 +37,7 @@ def _normalize_date(raw_date, stmt_year, stmt_month):
     return f"{year:04d}-{month:02d}-{day:02d}"
 
 
-def _parse_maybank_layout(pdf, label="Maybank"):
+def parse_maybank_family(pdf, label="Maybank"):
     logger.info("Parsing %s via zoned text flow + Decimal checksums", label)
     transactions = []
     current_tx = None
@@ -260,11 +260,3 @@ def _parse_maybank_layout(pdf, label="Maybank"):
         })
 
     return final_data
-
-
-def parse_maybank(pdf):
-    return _parse_maybank_layout(pdf, label="Maybank Main")
-
-
-def parse_mae(pdf):
-    return _parse_maybank_layout(pdf, label="MAE")

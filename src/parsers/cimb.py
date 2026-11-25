@@ -80,9 +80,8 @@ def _split_cimb_payee_memo(lines, row_idx, tx_date):
 
     return " ".join(payee_parts), " ".join(memo_parts)
 
-
-def parse_cimb(pdf):
-    logger.info("Parsing CIMB via text flow + balance-delta sign resolution")
+def parse_cimb(pdf, label="CIMB"):
+    logger.info("Parsing %s via text flow + balance-delta sign resolution", label)
     transactions = []
     current_tx = None
 
