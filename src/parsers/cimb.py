@@ -12,6 +12,9 @@ CIMB_TEMPLATE_RULES = {
     "I-FUNDS TR FROM SA": "memo_then_payee",
     "I-FUNDS TR TO SA": "payee_then_memo",
     "I-PAYMENT": "payee_until_ref",
+    "BULK SETTLEMENT DR": "payee_until_ref",
+    "BULK SETTLEMENT CR": "payee_until_ref",
+    "MYDEBIT PURCHASE": "payee_until_ref",
 }
 
 CIMB_FALLBACK_MEMO_LABELS = {
@@ -22,7 +25,11 @@ CIMB_FALLBACK_MEMO_LABELS = {
 
 def _is_cimb_ref_token(text):
     s = text.strip()
-    return len(s) >= 10 and s.isalnum() and any(c.isdigit() for c in s)
+    if len(s) < 10 or " " in s:
+        return False
+    if not all(c.isalnum() or c in "*-_/" for c in s):
+        return False
+    return sum(c.isdigit() for c in s) >= 4
 
 
 def _split_cimb_payee_memo(lines, row_idx, tx_date):
@@ -35,16 +42,20 @@ def _split_cimb_payee_memo(lines, row_idx, tx_date):
     rule = CIMB_TEMPLATE_RULES.get(tx_type)
 
     if rule == "memo_then_payee":
-        if len(lines) == 2:
-            return lines[1], lines[0]
-        memo_parts = [lines[0], lines[1]]
-        payee_parts = []
-        for line in lines[2:]:
+        text_lines = []
+        ref_tokens = []
+        for line in lines[1:]:
             if _is_cimb_ref_token(line):
-                memo_parts.append(line)
+                ref_tokens.append(line)
             else:
-                payee_parts.append(line)
-        return " ".join(payee_parts) or lines[2], " ".join(memo_parts)
+                text_lines.append(line)
+
+        if not text_lines:
+            return lines[0], " ".join(ref_tokens)
+
+        payee = text_lines[-1]
+        memo_parts = [lines[0]] + text_lines[:-1] + ref_tokens
+        return payee, " ".join(memo_parts)
 
     if rule == "payee_then_memo":
         payee = lines[1]
@@ -59,7 +70,9 @@ def _split_cimb_payee_memo(lines, row_idx, tx_date):
                 memo_parts.append(line)
             else:
                 payee_parts.append(line)
-        return " ".join(payee_parts) or lines[1], " ".join(memo_parts)
+        if not payee_parts:
+            return memo_parts.pop(0), " ".join(memo_parts)
+        return " ".join(payee_parts), " ".join(memo_parts)
 
     logger.warning(
         "Unmapped CIMB template at row %d (%s) — using fallback split%s",
@@ -76,9 +89,10 @@ def _split_cimb_payee_memo(lines, row_idx, tx_date):
             payee_parts.append(line)
 
     if not payee_parts:
-        payee_parts.append(memo_parts.pop(1) if len(memo_parts) > 1 else memo_parts.pop(0))
+        payee_parts.append(memo_parts.pop(0))
 
     return " ".join(payee_parts), " ".join(memo_parts)
+
 
 def parse_cimb(pdf, label="CIMB"):
     logger.info("Parsing %s via text flow + balance-delta sign resolution", label)
@@ -96,13 +110,16 @@ def parse_cimb(pdf, label="CIMB"):
     page_num_re = re.compile(r'^(?:page|muka\s+surat)\s+\d+', re.IGNORECASE)
 
     page_footer_triggers = [
+        "IMPORTANTNOTICE", "NOTISPENTING",
+        "THEBANKMUSTBEINFORMED", "YOUCANTRANSFERFUNDS",
+        "FORMOREINFORMATION", "ENDOFSTATEMENT", "AKHIRPENYATA",
         "PROTECTEDBYPIDM", "DILINDUNGIOLEHPIDM",
         "CIMBBANKBERHAD", "CIMBISLAMIC",
         "PLEASENOTE", "SILASEMAK", "PERHATIAN",
     ]
     header_noise = [
         "TARIKH", "DISKRIPSI", "NO.RUJUKAN", "PENGELUARAN",
-        "SIMPANAN", "CUKAI", "BAKI", "BALANCEBROUGHTFORWARD",
+        "SIMPANAN", "DEPOSIT", "CUKAI", "BAKI", "BALANCEBROUGHTFORWARD",
     ]
 
     opening_balance = None
@@ -167,8 +184,7 @@ def parse_cimb(pdf, label="CIMB"):
                 break
 
             if page_num_re.match(line) or any(t in compact for t in page_footer_triggers):
-                in_tx_zone = False
-                continue
+                break
 
             if "OPENINGBALANCE" in compact:
                 if opening_balance is None:
@@ -177,7 +193,7 @@ def parse_cimb(pdf, label="CIMB"):
                         opening_balance = Decimal(m.group(1).replace(",", ""))
                 continue
 
-            if compact.replace("(MYR)", "") == "" or (
+            if compact.replace("(MYR)", "").replace("(RM)", "") == "" or (
                 not date_pattern.match(line)
                 and sum(1 for h in header_noise if h in compact) >= 2
             ):
@@ -233,17 +249,17 @@ def parse_cimb(pdf, label="CIMB"):
             and closing_balance is not None
             and opening_balance == closing_balance
         ):
-            logger.info("Verified empty CIMB statement (0 transactions)")
+            logger.info("Verified empty %s statement (0 transactions)", label)
             return []
         detail = f"open={opening_balance}, close={closing_balance}"
         raise ValueError(
-            f"Extracted 0 transactions from CIMB and could not verify empty statement "
+            f"Extracted 0 transactions from {label} and could not verify empty statement "
             f"(saw_zone={saw_tx_zone}, has_open={opening_balance is not None}, "
             f"has_close={closing_balance is not None}){pii_detail(detail)}"
         )
 
     if opening_balance is None:
-        raise ValueError("Could not detect CIMB OPENING BALANCE to resolve transaction signs.")
+        raise ValueError(f"Could not detect {label} OPENING BALANCE to resolve transaction signs.")
 
     prev_balance = opening_balance
     final_data = []
@@ -252,7 +268,7 @@ def parse_cimb(pdf, label="CIMB"):
         if tx["amount"] is None or tx["balance"] is None:
             detail = f"desc_lines={tx['desc_lines']!r}"
             raise ValueError(
-                f"Missing amount/balance for CIMB transaction at row {idx} ({tx['Date']})"
+                f"Missing amount/balance for {label} transaction at row {idx} ({tx['Date']})"
                 f"{pii_detail(detail)}"
             )
 
@@ -272,7 +288,7 @@ def parse_cimb(pdf, label="CIMB"):
                 f"tax={tax:.2f}, curr={tx['balance']:.2f}, delta={delta:.2f}"
             )
             raise ValueError(
-                f"CIMB balance mismatch at row {idx} ({tx['Date']}){pii_detail(detail)}"
+                f"{label} balance mismatch at row {idx} ({tx['Date']}){pii_detail(detail)}"
             )
 
         prev_balance = tx["balance"]
@@ -291,11 +307,12 @@ def parse_cimb(pdf, label="CIMB"):
     if closing_balance is not None and prev_balance != closing_balance:
         detail = f"computed={prev_balance:.2f}, printed={closing_balance:.2f}"
         raise ValueError(
-            f"CIMB closing balance checksum failed{pii_detail(detail)}"
+            f"{label} closing balance checksum failed{pii_detail(detail)}"
         )
 
     logger.debug(
-        "CIMB checksums passed (%d transactions across %d pages)",
+        "%s checksums passed (%d transactions across %d pages)",
+        label,
         len(final_data),
         len(pdf.pages),
     )

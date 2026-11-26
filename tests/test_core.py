@@ -3,13 +3,14 @@ import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from config import load_config, resolve_bank_type
 from log_config import configure_logging, safe_filename
-from parsers.cimb import _is_cimb_ref_token, _split_cimb_payee_memo
+from parsers.cimb import _is_cimb_ref_token, _split_cimb_payee_memo, parse_cimb
 from parsers.maybank import _normalize_date, _parse_signed_decimal
 
 
@@ -88,6 +89,77 @@ class TestCimbTemplates(unittest.TestCase):
         self.assertEqual(
             _split_cimb_payee_memo(lines, 1, "2026-01-01"),
             ("FPXPAY ACME WEB SOLUTIONS SDN BH", "I-PAYMENT ctt2rjthm05tc08bede0"),
+        )
+
+    def test_ref_token_allows_asterisk_and_rejects_merchants(self):
+        self.assertTrue(_is_cimb_ref_token("251120*CXP001455120"))
+        self.assertFalse(_is_cimb_ref_token("99SPEEDMART"))
+
+    def test_duitnow_multiline_memo_keeps_final_line_as_payee(self):
+        lines = ["DUITNOW TO ACCOUNT", "Withdrawal", "ALICE", "ALICE TAN MEI LING"]
+        self.assertEqual(
+            _split_cimb_payee_memo(lines, 1, "2026-01-01"),
+            ("ALICE TAN MEI LING", "DUITNOW TO ACCOUNT Withdrawal ALICE"),
+        )
+
+    def test_bulk_settlement_ref_only_promotes_tx_type_to_payee(self):
+        lines = ["BULK SETTLEMENT DR", "2025112001201091235", "251120*CXP001455120"]
+        self.assertEqual(
+            _split_cimb_payee_memo(lines, 1, "2026-01-01"),
+            ("BULK SETTLEMENT DR", "2025112001201091235 251120*CXP001455120"),
+        )
+
+    def test_multipage_footer_and_rm_header_do_not_leak(self):
+        page1 = "\n".join([
+            "Date Description Ref No Withdrawal Deposits Tax Balance",
+            "Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki",
+            "(RM) (RM) (RM) (RM)",
+            "OPENING BALANCE 100.00",
+            "01/02/2026 BULK SETTLEMENT DR 40.00 60.00",
+            "2026020101234567890",
+            "260201*CXP001234567",
+            "Important Notice / Notis Penting",
+            "The Bank must be informed within 14 days.",
+        ])
+        page2 = "\n".join([
+            "Statement of Account",
+            "CIMB Islamic Bank Berhad",
+            "Date Description Ref No Withdrawal Deposits Tax Balance",
+            "Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki",
+            "(RM) (RM) (RM) (RM)",
+            "02/02/2026 CREDIT PROFIT/HIBAH 5.00 65.00",
+            "CLOSING BALANCE / BAKI PENUTUP 65.00",
+        ])
+        fake_pdf = SimpleNamespace(
+            pages=[
+                SimpleNamespace(extract_text=lambda: page1),
+                SimpleNamespace(extract_text=lambda: page2),
+            ]
+        )
+        rows = parse_cimb(fake_pdf)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["Payee"], "BULK SETTLEMENT DR")
+        self.assertNotIn("Important Notice", rows[0]["Memo"])
+        self.assertNotIn("(RM)", rows[0]["Memo"])
+        self.assertEqual(rows[1]["Payee"], "CREDIT PROFIT/HIBAH")
+        self.assertEqual(rows[1]["Amount"], "5.00")
+
+    def test_bulk_settlement_cr_and_mydebit_purchase(self):
+        self.assertEqual(
+            _split_cimb_payee_memo(
+                ["BULK SETTLEMENT CR", "2026020101234567890", "260201*CXP001234567"],
+                1,
+                "2026-02-01",
+            ),
+            ("BULK SETTLEMENT CR", "2026020101234567890 260201*CXP001234567"),
+        )
+        self.assertEqual(
+            _split_cimb_payee_memo(
+                ["MYDEBIT PURCHASE", "ACME MART KL", "5289****1234"],
+                1,
+                "2026-02-01",
+            ),
+            ("ACME MART KL", "MYDEBIT PURCHASE 5289****1234"),
         )
 
 
