@@ -19,6 +19,9 @@ def configure_logging(verbose=False, debug_pii=False):
     global _debug_pii
     _debug_pii = bool(debug_pii)
 
+    # Suppress harmless pdfminer font-metadata warnings (e.g. missing FontBBox)
+    logging.getLogger("pdfminer").setLevel(logging.ERROR)
+
     logger = logging.getLogger(LOGGER_ROOT)
     logger.setLevel(logging.DEBUG if (verbose or debug_pii) else logging.INFO)
     logger.propagate = False

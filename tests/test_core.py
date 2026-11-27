@@ -12,6 +12,7 @@ from config import load_config, resolve_bank_type
 from log_config import configure_logging, safe_filename
 from parsers.cimb import _is_cimb_ref_token, _split_cimb_payee_memo, parse_cimb
 from parsers.maybank import _normalize_date, _parse_signed_decimal
+from parsers.gxbank import _is_memo_color, _join_wrapped_lines, parse_gxbank
 
 
 class TestLogConfig(unittest.TestCase):
@@ -186,6 +187,171 @@ class TestConfigRouting(unittest.TestCase):
             cfg_path.chmod(0o600)
             with self.assertRaises(ValueError):
                 load_config(cfg_path)
+
+
+class TestGxBankParser(unittest.TestCase):
+    PRIMARY_RGB = (0.157, 0.204, 0.529)
+    MEMO_RGB = (0.663, 0.682, 0.812)
+
+    def _w(self, text, x0, top, color=None, width=None):
+        w = width if width is not None else max(len(text) * 5.0, 10.0)
+        return {
+            "text": text,
+            "x0": float(x0),
+            "x1": float(x0 + w),
+            "top": float(top),
+            "bottom": float(top + 10.0),
+            "non_stroking_color": self.PRIMARY_RGB if color is None else color,
+        }
+
+    def _header_words(self, top):
+        return [
+            self._w("Date", 30, top, width=25),
+            self._w("Transaction", 95, top, width=55),
+            self._w("description", 155, top, width=55),
+            self._w("Money", 280, top, width=30),
+            self._w("in", 312, top, width=10),
+            self._w("(RM)", 324, top, width=24),
+            self._w("Money", 360, top, width=30),
+            self._w("out", 392, top, width=16),
+            self._w("(RM)", 410, top, width=24),
+            self._w("Interest", 445, top, width=36),
+            self._w("earned", 483, top, width=32),
+            self._w("(RM)", 517, top, width=24),
+            self._w("Closing", 550, top, width=35),
+            self._w("balance", 587, top, width=35),
+            self._w("(RM)", 624, top, width=24),
+        ]
+
+    def test_color_classification_and_line_joining(self):
+        self.assertFalse(_is_memo_color(self.PRIMARY_RGB))
+        self.assertTrue(_is_memo_color(self.MEMO_RGB))
+        self.assertEqual(
+            _join_wrapped_lines(["Premium payment MICMY-", "032111"]),
+            "Premium payment MICMY-032111",
+        )
+        self.assertEqual(
+            _join_wrapped_lines(["Duitnow - Account", "number", "Fan"]),
+            "Duitnow - Account number Fan",
+        )
+
+    def test_multipage_color_split_fx_note_interest_and_checksums(self):
+        page1_words = [
+            self._w("October", 30, 40),
+            self._w("2026", 75, 40),
+            self._w("RM50.00", 30, 70),
+            self._w("RM20.00", 120, 70),
+            self._w("RM0.05", 210, 70),
+            self._w("RM130.05", 300, 70),
+            self._w("Money", 30, 84),
+            self._w("in", 65, 84),
+            self._w("Money", 120, 84),
+            self._w("out", 155, 84),
+            self._w("Interest", 210, 84),
+            self._w("earned", 255, 84),
+            self._w("Closing", 300, 84),
+            self._w("balance", 345, 84),
+            *self._header_words(110),
+            self._w("Tarikh", 30, 122),
+            self._w("Baki", 550, 122),
+            # Opening balance
+            self._w("1", 30, 140),
+            self._w("Oct", 40, 140),
+            self._w("2026", 60, 140),
+            self._w("Opening", 95, 140),
+            self._w("balance", 140, 140),
+            self._w("100.00", 580, 140),
+            self._w("12:00", 30, 152, color=self.MEMO_RGB),
+            self._w("AM", 60, 152, color=self.MEMO_RGB),
+            # Tx 1: FX card spend with -USD note in Money out column
+            self._w("2", 30, 170),
+            self._w("Oct", 42, 170),
+            self._w("PROTON", 95, 170),
+            self._w("WILMINGTON", 140, 170),
+            self._w("-20.00", 390, 170),
+            self._w("80.00", 580, 170),
+            self._w("09:15", 30, 182, color=self.MEMO_RGB),
+            self._w("AM", 60, 182, color=self.MEMO_RGB),
+            self._w("GX", 95, 182, color=self.MEMO_RGB),
+            self._w("Card", 112, 182, color=self.MEMO_RGB),
+            self._w("-USD4.50", 390, 182, color=self.MEMO_RGB),
+            # Page 1 footer
+            self._w("GX", 30, 750),
+            self._w("Bank", 48, 750),
+            self._w("Berhad", 78, 750),
+            self._w("Page", 30, 765),
+            self._w("1-2", 60, 765),
+        ]
+
+        page2_words = [
+            *self._header_words(40),
+            self._w("Tarikh", 30, 52),
+            self._w("Baki", 550, 52),
+            # Tx 2: Multi-line payee + multi-line memo + hyphen join
+            self._w("5", 30, 80),
+            self._w("Oct", 42, 80),
+            self._w("ALICE", 95, 80),
+            self._w("+50.00", 305, 80),
+            self._w("130.00", 580, 80),
+            self._w("03:10", 30, 92, color=self.MEMO_RGB),
+            self._w("PM", 60, 92, color=self.MEMO_RGB),
+            self._w("TAN", 95, 92, color=self.PRIMARY_RGB),
+            self._w("Duitnow", 95, 104, color=self.MEMO_RGB),
+            self._w("-", 138, 104, color=self.MEMO_RGB),
+            self._w("Account", 148, 104, color=self.MEMO_RGB),
+            self._w("REF-", 95, 116, color=self.MEMO_RGB),
+            self._w("9988", 95, 128, color=self.MEMO_RGB),
+            # Tx 3: Interest earned column
+            self._w("6", 30, 150),
+            self._w("Oct", 42, 150),
+            self._w("Interest", 95, 150),
+            self._w("earned", 140, 150),
+            self._w("0.05", 490, 150),
+            self._w("130.05", 580, 150),
+            # Footer totals row
+            self._w("+50.00", 305, 180),
+            self._w("-20.00", 390, 180),
+            self._w("0.05", 490, 180),
+            self._w("130.05", 580, 180),
+            # Note boilerplate
+            self._w("Note/Perhatian", 30, 210),
+        ]
+
+        fake_pdf = SimpleNamespace(
+            pages=[
+                SimpleNamespace(extract_words=lambda **_: page1_words),
+                SimpleNamespace(extract_words=lambda **_: page2_words),
+            ]
+        )
+        rows = parse_gxbank(fake_pdf)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(
+            rows[0],
+            {
+                "Date": "2026-10-02",
+                "Payee": "PROTON WILMINGTON",
+                "Memo": "GX Card -USD4.50",
+                "Amount": "-20.00",
+            },
+        )
+        self.assertEqual(
+            rows[1],
+            {
+                "Date": "2026-10-05",
+                "Payee": "ALICE TAN",
+                "Memo": "Duitnow - Account REF-9988",
+                "Amount": "50.00",
+            },
+        )
+        self.assertEqual(
+            rows[2],
+            {
+                "Date": "2026-10-06",
+                "Payee": "Interest earned",
+                "Memo": "",
+                "Amount": "0.05",
+            },
+        )
 
 
 if __name__ == "__main__":

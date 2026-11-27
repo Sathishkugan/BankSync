@@ -19,7 +19,7 @@ from config import load_config, resolve_bank_type
 from log_config import configure_logging, safe_filename
 
 EXPECTED_HEADERS = ["Date", "Payee", "Memo", "Amount"]
-UNIMPLEMENTED_BANKS = {"gxbank", "tng"}
+UNIMPLEMENTED_BANKS = {"tng"}
 
 
 def run_unit_tests():
@@ -155,7 +155,7 @@ def main():
     parser.add_argument(
         "--include-unimplemented",
         action="store_true",
-        help="Do not skip placeholder parsers (gxbank, tng)",
+        help="Do not skip placeholder parsers (tng)",
     )
     args = parser.parse_args()
 
