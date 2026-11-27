@@ -31,7 +31,8 @@ def _normalize_date(raw_date, stmt_year, stmt_month):
     else:
         if stmt_year is None:
             raise ValueError(
-                f"Found DD/MM date '{raw_date}' but could not detect Statement Date year from page 1."
+                f"Found DD/MM date '{raw_date}' but could not detect "
+                "Statement Date year from page 1."
             )
         year = stmt_year - 1 if (stmt_month is not None and month > stmt_month) else stmt_year
     return f"{year:04d}-{month:02d}-{day:02d}"
@@ -43,27 +44,30 @@ def parse_maybank_family(pdf, label="Maybank"):
     current_tx = None
 
     tx_line_pattern = re.compile(
-        r'^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(.*?)\s+([\d,]*\.\d{2})\s*([+-])\s+(-?[\d,]*\.\d{2}[+-]?)$'
+        r"^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(.*?)\s+([\d,]*\.\d{2})\s*([+-])\s+(-?[\d,]*\.\d{2}[+-]?)$"
     )
-    header_date_pattern = re.compile(r'\b(\d{2})/(\d{2})/(\d{2,4})\b')
+    header_date_pattern = re.compile(r"\b(\d{2})/(\d{2})/(\d{2,4})\b")
     beginning_bal_pattern = re.compile(
-        r'(?:BEGINNING\s+BALANCE|BAKI\s+AWAL)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)',
+        r"(?:BEGINNING\s+BALANCE|BAKI\s+AWAL)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)",
         re.IGNORECASE,
     )
     ending_bal_pattern = re.compile(
-        r'(?:ENDING\s+BALANCE|BAKI\s+AKHIR)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)',
+        r"(?:ENDING\s+BALANCE|BAKI\s+AKHIR)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)",
         re.IGNORECASE,
     )
     summary_total_pattern = re.compile(
-        r'(?:TOTAL|JUMLAH)\s+(CREDIT|KREDIT|DEBIT)\s*:?\s*(?:RM\s*)?([\d,]*\.\d{2})',
+        r"(?:TOTAL|JUMLAH)\s+(CREDIT|KREDIT|DEBIT)\s*:?\s*(?:RM\s*)?([\d,]*\.\d{2})",
         re.IGNORECASE,
     )
 
     page_footer_triggers = ["PERHATIAN/NOTE", "PERHATION/NOTE", "(1)SEMUA"]
     statement_end_triggers = [
-        "ENDINGBALANCE", "BAKIAKHIR",
-        "TOTALDEBIT", "JUMLAHDEBIT",
-        "TOTALCREDIT", "JUMLAHKREDIT",
+        "ENDINGBALANCE",
+        "BAKIAKHIR",
+        "TOTALDEBIT",
+        "JUMLAHDEBIT",
+        "TOTALCREDIT",
+        "JUMLAHKREDIT",
     ]
     no_tx_triggers = ["NOTRANSACTION", "TIADAURUSNIAGA", "NOACTIVITY"]
     ignore_inside_zone = ["BEGINNINGBALANCE", "BALANCEBROUGHTFORWARD"]
@@ -84,8 +88,8 @@ def parse_maybank_family(pdf, label="Maybank"):
         text = page.extract_text() or ""
         in_transaction_zone = False
 
-        for line in text.split('\n'):
-            line = line.strip()
+        for raw_line in text.split("\n"):
+            line = raw_line.strip()
             if not line:
                 continue
 
@@ -163,10 +167,7 @@ def parse_maybank_family(pdf, label="Maybank"):
 
     # Empty statement verification
     if not transactions:
-        zero_totals = (
-            summary_totals.get("CREDIT") == ZERO
-            and summary_totals.get("DEBIT") == ZERO
-        )
+        zero_totals = summary_totals.get("CREDIT") == ZERO and summary_totals.get("DEBIT") == ZERO
         if saw_no_tx_notice or (saw_tx_zone and zero_totals):
             if (
                 beginning_balance is not None
@@ -174,9 +175,7 @@ def parse_maybank_family(pdf, label="Maybank"):
                 and beginning_balance != ending_balance
             ):
                 detail = f"beginning={beginning_balance:.2f}, ending={ending_balance:.2f}"
-                raise ValueError(
-                    f"{label} empty-statement balance mismatch{pii_detail(detail)}"
-                )
+                raise ValueError(f"{label} empty-statement balance mismatch{pii_detail(detail)}")
             logger.info("Verified empty %s statement (0 transactions)", label)
             return []
 
@@ -212,24 +211,18 @@ def parse_maybank_family(pdf, label="Maybank"):
 
     if ending_balance is not None and prev_balance != ending_balance:
         detail = f"computed={prev_balance:.2f}, printed={ending_balance:.2f}"
-        raise ValueError(
-            f"{label} ending balance checksum failed{pii_detail(detail)}"
-        )
+        raise ValueError(f"{label} ending balance checksum failed{pii_detail(detail)}")
 
     computed_credit = sum((tx["amount"] for tx in transactions if tx["amount"] > ZERO), ZERO)
     computed_debit = sum((-tx["amount"] for tx in transactions if tx["amount"] < ZERO), ZERO)
 
     if "CREDIT" in summary_totals and computed_credit != summary_totals["CREDIT"]:
         detail = f"computed={computed_credit:.2f}, printed={summary_totals['CREDIT']:.2f}"
-        raise ValueError(
-            f"{label} TOTAL CREDIT checksum failed{pii_detail(detail)}"
-        )
+        raise ValueError(f"{label} TOTAL CREDIT checksum failed{pii_detail(detail)}")
 
     if "DEBIT" in summary_totals and computed_debit != summary_totals["DEBIT"]:
         detail = f"computed={computed_debit:.2f}, printed={summary_totals['DEBIT']:.2f}"
-        raise ValueError(
-            f"{label} TOTAL DEBIT checksum failed{pii_detail(detail)}"
-        )
+        raise ValueError(f"{label} TOTAL DEBIT checksum failed{pii_detail(detail)}")
 
     logger.debug(
         "%s checksums passed (%d transactions across %d pages)",
@@ -244,7 +237,7 @@ def parse_maybank_family(pdf, label="Maybank"):
 
         if len(lines) >= 2:
             payee = lines[1]
-            memo = " ".join([lines[0]] + lines[2:])
+            memo = " ".join([lines[0], *lines[2:]])
         elif len(lines) == 1:
             payee = lines[0]
             memo = ""
@@ -252,11 +245,13 @@ def parse_maybank_family(pdf, label="Maybank"):
             payee = ""
             memo = ""
 
-        final_data.append({
-            "Date": tx["Date"],
-            "Payee": payee,
-            "Memo": memo,
-            "Amount": f"{tx['amount']:.2f}",
-        })
+        final_data.append(
+            {
+                "Date": tx["Date"],
+                "Payee": payee,
+                "Memo": memo,
+                "Amount": f"{tx['amount']:.2f}",
+            }
+        )
 
     return final_data

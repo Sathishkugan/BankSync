@@ -9,35 +9,56 @@ logger = logging.getLogger("banksync.parsers.gxbank")
 ZERO = Decimal("0.00")
 
 _MONTH_MAP = {
-    "jan": 1, "january": 1, "januari": 1,
-    "feb": 2, "february": 2, "februari": 2,
-    "mar": 3, "march": 3, "mac": 3,
-    "apr": 4, "april": 4,
-    "may": 5, "mei": 5,
-    "jun": 6, "june": 6,
-    "jul": 7, "july": 7, "julai": 7,
-    "aug": 8, "august": 8, "ogo": 8, "ogos": 8,
-    "sep": 9, "sept": 9, "september": 9,
-    "oct": 10, "october": 10, "okt": 10, "oktober": 10,
-    "nov": 11, "november": 11,
-    "dec": 12, "december": 12, "dis": 12, "disember": 12,
+    "jan": 1,
+    "january": 1,
+    "januari": 1,
+    "feb": 2,
+    "february": 2,
+    "februari": 2,
+    "mar": 3,
+    "march": 3,
+    "mac": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "mei": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "julai": 7,
+    "aug": 8,
+    "august": 8,
+    "ogo": 8,
+    "ogos": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "okt": 10,
+    "oktober": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+    "dis": 12,
+    "disember": 12,
 }
 
-_STMT_MONTH_RE = re.compile(r'^([A-Za-z]{3,9})\s+(\d{4})$')
-_ROW_DATE_RE = re.compile(r'^(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?$')
-_TIME_RE = re.compile(r'^\d{1,2}:\d{2}\s*(?:AM|PM)$', re.IGNORECASE)
-_AMOUNT_RE = re.compile(r'^[+-]?[\d,]+\.\d{2}$')
-_RM_SUMMARY_RE = re.compile(r'(-?)\s*RM\s*(-?[\d,]+\.\d{2})', re.IGNORECASE)
-_PAGE_FOOTER_RE = re.compile(r'^page\s+\d+(?:\s*[-/]\s*\d+|\s+of\s+\d+)?$', re.IGNORECASE)
+_STMT_MONTH_RE = re.compile(r"^([A-Za-z]{3,9})\s+(\d{4})$")
+_ROW_DATE_RE = re.compile(r"^(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{4}))?$")
+_TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*(?:AM|PM)$", re.IGNORECASE)
+_AMOUNT_RE = re.compile(r"^[+-]?[\d,]+\.\d{2}$")
+_RM_SUMMARY_RE = re.compile(r"(-?)\s*RM\s*(-?[\d,]+\.\d{2})", re.IGNORECASE)
+_PAGE_FOOTER_RE = re.compile(r"^page\s+\d+(?:\s*[-/]\s*\d+|\s+of\s+\d+)?$", re.IGNORECASE)
 
 _STATEMENT_END_TRIGGERS = (
     "NOTE/PERHATIAN",
     "THEENTRIESANDBALANCE",
     "FORMOREHELP",
 )
-_PAGE_FOOTER_TRIGGERS = (
-    "GXBANKBERHAD",
-)
+_PAGE_FOOTER_TRIGGERS = ("GXBANKBERHAD",)
 _NO_TX_TRIGGERS = (
     "NOTRANSACTION",
     "TIADAURUSNIAGA",
@@ -345,13 +366,11 @@ def parse_gxbank(pdf, label="GXBank"):
 
                 tx_kind = None
                 tx_amount = None
-                populated = [
-                    ("IN", abs(in_amt)) for _ in (0,) if in_amt is not None
-                ] + [
-                    ("OUT", -abs(out_amt)) for _ in (0,) if out_amt is not None
-                ] + [
-                    ("INTEREST", abs(int_amt)) for _ in (0,) if int_amt is not None
-                ]
+                populated = (
+                    [("IN", abs(in_amt)) for _ in (0,) if in_amt is not None]
+                    + [("OUT", -abs(out_amt)) for _ in (0,) if out_amt is not None]
+                    + [("INTEREST", abs(int_amt)) for _ in (0,) if int_amt is not None]
+                )
 
                 if len(populated) == 1:
                     tx_kind, tx_amount = populated[0]
@@ -397,7 +416,10 @@ def parse_gxbank(pdf, label="GXBank"):
                     elif out_amt is not None:
                         current_tx["kind"], current_tx["amount"] = "OUT", -abs(out_amt)
                     elif int_amt is not None:
-                        current_tx["kind"], current_tx["amount"] = "INTEREST", abs(int_amt)
+                        current_tx["kind"], current_tx["amount"] = (
+                            "INTEREST",
+                            abs(int_amt),
+                        )
                 if current_tx["balance"] is None and bal_amt is not None:
                     current_tx["balance"] = bal_amt
 
@@ -448,7 +470,9 @@ def parse_gxbank(pdf, label="GXBank"):
         )
 
     if opening_balance is None:
-        raise ValueError(f"Could not detect {label} Opening balance for running-balance verification.")
+        raise ValueError(
+            f"Could not detect {label} Opening balance for running-balance verification."
+        )
 
     # 2. Row-by-row running balance verification
     prev_balance = opening_balance
@@ -464,22 +488,25 @@ def parse_gxbank(pdf, label="GXBank"):
                 f"expected={expected:.2f}, printed={tx['balance']:.2f}"
             )
             raise ValueError(
-                f"{label} running balance mismatch at row {idx} ({tx['Date']})"
-                f"{pii_detail(detail)}"
+                f"{label} running balance mismatch at row {idx} ({tx['Date']}){pii_detail(detail)}"
             )
         prev_balance = tx["balance"]
 
     # 3. Statement-level totals verification (table footer and/or page 1 summary card)
     if reference_totals is None:
         raise ValueError(
-            f"{label} checksum verification failed: could not detect summary totals or closing balance."
+            f"{label} checksum verification failed: "
+            "could not detect summary totals or closing balance."
         )
 
     computed_in = sum((tx["amount"] for tx in transactions if tx["kind"] == "IN"), ZERO)
     computed_out = sum((-tx["amount"] for tx in transactions if tx["kind"] == "OUT"), ZERO)
     computed_int = sum((tx["amount"] for tx in transactions if tx["kind"] == "INTEREST"), ZERO)
 
-    for source_name, totals in (("footer totals", footer_totals), ("summary card", summary_card)):
+    for source_name, totals in (
+        ("footer totals", footer_totals),
+        ("summary card", summary_card),
+    ):
         if totals is None:
             continue
         if prev_balance != totals["CLOSING"]:
@@ -517,11 +544,13 @@ def parse_gxbank(pdf, label="GXBank"):
         if not payee and memo:
             payee, memo = memo, ""
 
-        final_data.append({
-            "Date": tx["Date"],
-            "Payee": payee,
-            "Memo": memo,
-            "Amount": f"{tx['amount']:.2f}",
-        })
+        final_data.append(
+            {
+                "Date": tx["Date"],
+                "Payee": payee,
+                "Memo": memo,
+                "Amount": f"{tx['amount']:.2f}",
+            }
+        )
 
     return final_data

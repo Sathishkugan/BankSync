@@ -18,8 +18,12 @@ CIMB_TEMPLATE_RULES = {
 }
 
 CIMB_FALLBACK_MEMO_LABELS = {
-    "FUND TRANSFER", "FUNDS TRANSFER", "TRANSFER",
-    "INSTANT TRANSFER", "IBG TRANSFER", "PAYMENT",
+    "FUND TRANSFER",
+    "FUNDS TRANSFER",
+    "TRANSFER",
+    "INSTANT TRANSFER",
+    "IBG TRANSFER",
+    "PAYMENT",
 }
 
 
@@ -54,12 +58,12 @@ def _split_cimb_payee_memo(lines, row_idx, tx_date):
             return lines[0], " ".join(ref_tokens)
 
         payee = text_lines[-1]
-        memo_parts = [lines[0]] + text_lines[:-1] + ref_tokens
+        memo_parts = [lines[0], *text_lines[:-1], *ref_tokens]
         return payee, " ".join(memo_parts)
 
     if rule == "payee_then_memo":
         payee = lines[1]
-        memo = " ".join([lines[0]] + lines[2:])
+        memo = " ".join([lines[0], *lines[2:]])
         return payee, memo
 
     if rule == "payee_until_ref":
@@ -99,27 +103,40 @@ def parse_cimb(pdf, label="CIMB"):
     transactions = []
     current_tx = None
 
-    date_pattern = re.compile(r'^(\d{2}/\d{2}/\d{4})\s*(.*)$')
+    date_pattern = re.compile(r"^(\d{2}/\d{2}/\d{4})\s*(.*)$")
     triple_amt_re = re.compile(
-        r'^(?:(.*?)\s+)?(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$'
+        r"^(?:(.*?)\s+)?(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$"
     )
-    pair_amt_re = re.compile(
-        r'^(?:(.*?)\s+)?(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$'
-    )
-    single_amt_re = re.compile(r'(-?[\d,]+\.\d{2})\s*$')
-    page_num_re = re.compile(r'^(?:page|muka\s+surat)\s+\d+', re.IGNORECASE)
+    pair_amt_re = re.compile(r"^(?:(.*?)\s+)?(-?[\d,]+\.\d{2})\s+(-?[\d,]+\.\d{2})$")
+    single_amt_re = re.compile(r"(-?[\d,]+\.\d{2})\s*$")
+    page_num_re = re.compile(r"^(?:page|muka\s+surat)\s+\d+", re.IGNORECASE)
 
     page_footer_triggers = [
-        "IMPORTANTNOTICE", "NOTISPENTING",
-        "THEBANKMUSTBEINFORMED", "YOUCANTRANSFERFUNDS",
-        "FORMOREINFORMATION", "ENDOFSTATEMENT", "AKHIRPENYATA",
-        "PROTECTEDBYPIDM", "DILINDUNGIOLEHPIDM",
-        "CIMBBANKBERHAD", "CIMBISLAMIC",
-        "PLEASENOTE", "SILASEMAK", "PERHATIAN",
+        "IMPORTANTNOTICE",
+        "NOTISPENTING",
+        "THEBANKMUSTBEINFORMED",
+        "YOUCANTRANSFERFUNDS",
+        "FORMOREINFORMATION",
+        "ENDOFSTATEMENT",
+        "AKHIRPENYATA",
+        "PROTECTEDBYPIDM",
+        "DILINDUNGIOLEHPIDM",
+        "CIMBBANKBERHAD",
+        "CIMBISLAMIC",
+        "PLEASENOTE",
+        "SILASEMAK",
+        "PERHATIAN",
     ]
     header_noise = [
-        "TARIKH", "DISKRIPSI", "NO.RUJUKAN", "PENGELUARAN",
-        "SIMPANAN", "DEPOSIT", "CUKAI", "BAKI", "BALANCEBROUGHTFORWARD",
+        "TARIKH",
+        "DISKRIPSI",
+        "NO.RUJUKAN",
+        "PENGELUARAN",
+        "SIMPANAN",
+        "DEPOSIT",
+        "CUKAI",
+        "BAKI",
+        "BALANCEBROUGHTFORWARD",
     ]
 
     opening_balance = None
@@ -153,8 +170,8 @@ def parse_cimb(pdf, label="CIMB"):
         text = page.extract_text() or ""
         in_tx_zone = False
 
-        for line in text.split('\n'):
-            line = line.strip()
+        for raw_line in text.split("\n"):
+            line = raw_line.strip()
             if not line:
                 continue
 
@@ -194,8 +211,7 @@ def parse_cimb(pdf, label="CIMB"):
                 continue
 
             if compact.replace("(MYR)", "").replace("(RM)", "") == "" or (
-                not date_pattern.match(line)
-                and sum(1 for h in header_noise if h in compact) >= 2
+                not date_pattern.match(line) and sum(1 for h in header_noise if h in compact) >= 2
             ):
                 continue
 
@@ -276,9 +292,7 @@ def parse_cimb(pdf, label="CIMB"):
         amt = tx["amount"]
         tax = tx["tax"]
 
-        if delta == amt - tax:
-            signed_amount = delta
-        elif delta == -(amt + tax):
+        if delta == amt - tax or delta == -(amt + tax):
             signed_amount = delta
         elif amt == Decimal("0.00") and delta == Decimal("0.00"):
             signed_amount = Decimal("0.00")
@@ -297,18 +311,18 @@ def parse_cimb(pdf, label="CIMB"):
         if tax != Decimal("0.00"):
             memo = f"{memo} (Tax: {tax:.2f})".strip()
 
-        final_data.append({
-            "Date": iso_date,
-            "Payee": payee,
-            "Memo": memo,
-            "Amount": f"{signed_amount:.2f}",
-        })
+        final_data.append(
+            {
+                "Date": iso_date,
+                "Payee": payee,
+                "Memo": memo,
+                "Amount": f"{signed_amount:.2f}",
+            }
+        )
 
     if closing_balance is not None and prev_balance != closing_balance:
         detail = f"computed={prev_balance:.2f}, printed={closing_balance:.2f}"
-        raise ValueError(
-            f"{label} closing balance checksum failed{pii_detail(detail)}"
-        )
+        raise ValueError(f"{label} closing balance checksum failed{pii_detail(detail)}")
 
     logger.debug(
         "%s checksums passed (%d transactions across %d pages)",

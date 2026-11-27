@@ -26,7 +26,11 @@ def _open_pdf(path, bank_type, keyring_service):
     try:
         return pdfplumber.open(path)
     except (PDFPasswordIncorrect, PdfminerException):
-        logger.debug("PDF %s appears encrypted; querying keyring for '%s'", masked_name, bank_type)
+        logger.debug(
+            "PDF %s appears encrypted; querying keyring for '%s'",
+            masked_name,
+            bank_type,
+        )
 
     pwd = keyring.get_password(keyring_service, bank_type)
     if not pwd:
@@ -38,7 +42,7 @@ def _open_pdf(path, bank_type, keyring_service):
     try:
         return pdfplumber.open(path, password=pwd)
     except (PDFPasswordIncorrect, PdfminerException):
-        raise ValueError(f"Incorrect keyring password for '{bank_type}' on {masked_name}")
+        raise ValueError(f"Incorrect keyring password for '{bank_type}' on {masked_name}") from None
 
 
 def _write_csv_atomic(output_file, rows):
@@ -85,7 +89,8 @@ def process_statement(pdf_path, output_dir, bank_override=None, config_path=None
     out_path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix" and (stat.S_IMODE(out_path.stat().st_mode) & 0o077):
         logger.warning(
-            "Output directory has permissions broader than 0700; consider running 'chmod 700' on it."
+            "Output directory has permissions broader than 0700; "
+            "consider running 'chmod 700' on it."
         )
 
     cfg = load_config(config_path)
@@ -137,7 +142,7 @@ if __name__ == "__main__":
             bank_override=args.bank,
             config_path=args.config,
         )
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, TypeError, FileNotFoundError) as e:
         logger.error("%s", e)
         sys.exit(1)
     except Exception as e:

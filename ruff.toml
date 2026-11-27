@@ -1,0 +1,14 @@
+target-version = "py311"
+line-length = 100
+
+[lint]
+select = ["E", "F", "I", "UP", "B", "S", "PLW", "TRY", "FLY", "EXE", "RUF"]
+ignore = [
+    "TRY003",  # Descriptive inline ValueError/TypeError messages are intentional
+    "TRY400",  # Omit tracebacks in logger.error() unless --debug-pii is enabled
+]
+
+[lint.per-file-ignores]
+"scripts/verify_all.py" = ["E402"]
+"tests/test_core.py" = ["E402"]
+"tools/debugger.py" = ["E402"]

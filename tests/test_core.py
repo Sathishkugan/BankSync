@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import textwrap
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -11,8 +12,8 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from config import load_config, resolve_bank_type
 from log_config import configure_logging, safe_filename
 from parsers.cimb import _is_cimb_ref_token, _split_cimb_payee_memo, parse_cimb
-from parsers.maybank import _normalize_date, _parse_signed_decimal
 from parsers.gxbank import _is_memo_color, _join_wrapped_lines, parse_gxbank
+from parsers.maybank import _normalize_date, _parse_signed_decimal
 
 
 class TestLogConfig(unittest.TestCase):
@@ -24,15 +25,15 @@ class TestLogConfig(unittest.TestCase):
         long_acct = "8001" + "2345" + "6789"
 
         self.assertEqual(
-            safe_filename(f"/tmp/private/{hyphen_acct}_20251031.pdf"),
+            safe_filename(f"/mnt/vault/{hyphen_acct}_20251031.pdf"),
             "1***9012_20251031.pdf",
         )
         self.assertEqual(
-            safe_filename(f"/tmp/private/{long_acct}_202610.pdf"),
+            safe_filename(f"/mnt/vault/{long_acct}_202610.pdf"),
             "8***6789_202610.pdf",
         )
         self.assertEqual(
-            safe_filename("/tmp/private/eStatement_2026-10-31.pdf"),
+            safe_filename("/mnt/vault/eStatement_2026-10-31.pdf"),
             "eStatement_2026-10-31.pdf",
         )
 
@@ -72,11 +73,15 @@ class TestCimbTemplates(unittest.TestCase):
 
     def test_ifunds_from_and_to_sa(self):
         self.assertEqual(
-            _split_cimb_payee_memo(["I-FUNDS TR FROM SA", "Fund Transfer", "Bob Lim"], 1, "2026-01-01"),
+            _split_cimb_payee_memo(
+                ["I-FUNDS TR FROM SA", "Fund Transfer", "Bob Lim"], 1, "2026-01-01"
+            ),
             ("Bob Lim", "I-FUNDS TR FROM SA Fund Transfer"),
         )
         self.assertEqual(
-            _split_cimb_payee_memo(["I-FUNDS TR TO SA", "Bob Lim", "Fund Transfer"], 1, "2026-01-01"),
+            _split_cimb_payee_memo(
+                ["I-FUNDS TR TO SA", "Bob Lim", "Fund Transfer"], 1, "2026-01-01"
+            ),
             ("Bob Lim", "I-FUNDS TR TO SA Fund Transfer"),
         )
 
@@ -111,26 +116,28 @@ class TestCimbTemplates(unittest.TestCase):
         )
 
     def test_multipage_footer_and_rm_header_do_not_leak(self):
-        page1 = "\n".join([
-            "Date Description Ref No Withdrawal Deposits Tax Balance",
-            "Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki",
-            "(RM) (RM) (RM) (RM)",
-            "OPENING BALANCE 100.00",
-            "01/02/2026 BULK SETTLEMENT DR 40.00 60.00",
-            "2026020101234567890",
-            "260201*CXP001234567",
-            "Important Notice / Notis Penting",
-            "The Bank must be informed within 14 days.",
-        ])
-        page2 = "\n".join([
-            "Statement of Account",
-            "CIMB Islamic Bank Berhad",
-            "Date Description Ref No Withdrawal Deposits Tax Balance",
-            "Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki",
-            "(RM) (RM) (RM) (RM)",
-            "02/02/2026 CREDIT PROFIT/HIBAH 5.00 65.00",
-            "CLOSING BALANCE / BAKI PENUTUP 65.00",
-        ])
+        page1 = textwrap.dedent(
+            """\
+            Date Description Ref No Withdrawal Deposits Tax Balance
+            Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki
+            (RM) (RM) (RM) (RM)
+            OPENING BALANCE 100.00
+            01/02/2026 BULK SETTLEMENT DR 40.00 60.00
+            2026020101234567890
+            260201*CXP001234567
+            Important Notice / Notis Penting
+            The Bank must be informed within 14 days."""
+        )
+        page2 = textwrap.dedent(
+            """\
+            Statement of Account
+            CIMB Islamic Bank Berhad
+            Date Description Ref No Withdrawal Deposits Tax Balance
+            Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki
+            (RM) (RM) (RM) (RM)
+            02/02/2026 CREDIT PROFIT/HIBAH 5.00 65.00
+            CLOSING BALANCE / BAKI PENUTUP 65.00"""
+        )
         fake_pdf = SimpleNamespace(
             pages=[
                 SimpleNamespace(extract_text=lambda: page1),

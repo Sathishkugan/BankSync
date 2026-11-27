@@ -41,7 +41,7 @@ def _open_pdf(path, bank_type, keyring_service):
     try:
         return pdfplumber.open(path, password=pwd)
     except (PDFPasswordIncorrect, PdfminerException):
-        raise ValueError(f"Incorrect keyring password for '{bank_type}' on {path.name}.")
+        raise ValueError(f"Incorrect keyring password for '{bank_type}' on {path.name}.") from None
 
 
 def inspect_pdf(pdf_path, bank_type, page_num, render_image, keep_files):
@@ -69,7 +69,7 @@ def inspect_pdf(pdf_path, bank_type, page_num, render_image, keep_files):
 
         lines = (page.extract_text() or "").splitlines()
         for idx, line in enumerate(lines):
-            print(f"{idx:03d}: {repr(line)}")
+            print(f"{idx:03d}: {line!r}")
 
         if render_image:
             DEBUG_DIR.mkdir(mode=0o700, exist_ok=True)
@@ -85,7 +85,7 @@ def inspect_pdf(pdf_path, bank_type, page_num, render_image, keep_files):
                 try:
                     input("Press Enter when finished inspecting to delete debug images... ")
                 except KeyboardInterrupt:
-                    print("", file=sys.stderr)
+                    print(file=sys.stderr)
     finally:
         pdf.close()
         if created_debug_dir and not keep_files and DEBUG_DIR.exists():
@@ -96,7 +96,9 @@ def inspect_pdf(pdf_path, bank_type, page_num, render_image, keep_files):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Hardened BankSync PDF layout debugger")
     parser.add_argument("input_pdf", help="Path to PDF statement")
-    parser.add_argument("bank", choices=list(BANK_REGISTRY.keys()), help="Bank type for keyring lookup")
+    parser.add_argument(
+        "bank", choices=list(BANK_REGISTRY.keys()), help="Bank type for keyring lookup"
+    )
     parser.add_argument("--page", type=int, default=1, help="1-based page number (default: 1)")
     parser.add_argument("--image", action="store_true", help="Render 0600 tablefinder PNG")
     parser.add_argument(
@@ -108,6 +110,6 @@ if __name__ == "__main__":
 
     try:
         inspect_pdf(args.input_pdf, args.bank, args.page, args.image, args.keep)
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, TypeError, FileNotFoundError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

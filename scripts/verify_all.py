@@ -23,8 +23,16 @@ EXPECTED_HEADERS = ["Date", "Payee", "Memo", "Amount"]
 
 def run_unit_tests():
     print("==> Running unit tests...")
-    cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(REPO_ROOT / "tests"), "-v"]
-    result = subprocess.run(cmd, cwd=REPO_ROOT)
+    cmd = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        str(REPO_ROOT / "tests"),
+        "-v",
+    ]
+    result = subprocess.run(cmd, check=False, cwd=REPO_ROOT)  # noqa: S603
     return result.returncode == 0
 
 
@@ -34,7 +42,7 @@ def validate_csv(csv_path):
         if mode != 0o600:
             return False, f"expected 0600 permissions, got {oct(mode)}"
 
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+    with open(csv_path, encoding="utf-8", newline="") as f:
         reader = csv.reader(f)
         headers = next(reader, None)
         if headers != EXPECTED_HEADERS:
@@ -101,7 +109,7 @@ def run_pdf_regression(test_dir):
                 str(pdf),
                 str(scratch_dir),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True)  # noqa: S603
 
             if proc.returncode != 0:
                 last_err = (proc.stderr.strip().splitlines() or ["unknown error"])[-1]
@@ -134,7 +142,9 @@ def main():
         os.umask(0o077)
     configure_logging(verbose=False, debug_pii=False)
 
-    parser = argparse.ArgumentParser(description="Run BankSync unit tests and local PDF regression suite")
+    parser = argparse.ArgumentParser(
+        description="Run BankSync unit tests and local PDF regression suite"
+    )
     parser.add_argument(
         "--test-dir",
         default=str(REPO_ROOT / "test_files"),

@@ -48,11 +48,11 @@ def load_config(config_path=None):
 
     routing = data.get("routing", {})
     if not isinstance(routing, dict):
-        raise ValueError(f"[routing] in {path.name} must be a table.")
+        raise TypeError(f"[routing] in {path.name} must be a table.")
 
     user_prefixes = routing.get("prefixes", {})
     if not isinstance(user_prefixes, dict):
-        raise ValueError(f"[routing.prefixes] in {path.name} must be a table.")
+        raise TypeError(f"[routing.prefixes] in {path.name} must be a table.")
 
     for raw_prefix, raw_bank in user_prefixes.items():
         prefix = str(raw_prefix).strip().lower()
@@ -68,7 +68,7 @@ def load_config(config_path=None):
 
     keyring_cfg = data.get("keyring", {})
     if not isinstance(keyring_cfg, dict):
-        raise ValueError(f"[keyring] in {path.name} must be a table.")
+        raise TypeError(f"[keyring] in {path.name} must be a table.")
     if "service" in keyring_cfg:
         service = str(keyring_cfg["service"]).strip()
         if not service:
