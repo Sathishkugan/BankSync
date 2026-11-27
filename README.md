@@ -14,7 +14,6 @@ All parsing runs 100% locally with zero network calls, zero telemetry, OS-native
 | **MAE by Maybank2u** | `mae` | Supported | Same `Decimal` reconciliation + `DD/MM` year inference |
 | **CIMB** | `cimb` | Supported | Balance-delta sign resolution + `CLOSING BALANCE` checksum + template dispatch |
 | **GXBank** | `gxbank` | Planned | Placeholder |
-| **Touch 'n Go eWallet** | `tng` | Planned | Placeholder |
 
 ## Requirements
 
@@ -38,7 +37,7 @@ pip install -r requirements.txt
 
 ### 2. Configure Statement Filename Prefixes
 
-BankSync routes statements automatically using the leading character(s) of the PDF filename. Universal prefixes (`e` for CIMB, `t` for TNG) work out of the box; map your own account prefixes in a local `config.toml` (gitignored):
+BankSync routes statements automatically using the leading character(s) of the PDF filename. The universal prefix (`e` for CIMB) works out of the box; map your own account prefixes in a local `config.toml` (gitignored):
 
 ```bash
 cp config.example.toml config.toml
@@ -74,7 +73,7 @@ venv/bin/python src/parser.py /path/to/statement.pdf output/
 
 | Flag | Description |
 | :--- | :--- |
-| `--bank {maybank,mae,cimb,gxbank,tng}` | Override automatic prefix routing for a single file |
+| `--bank {maybank,mae,cimb,gxbank}` | Override automatic prefix routing for a single file |
 | `--config /path/to/custom.toml` | Load an alternate TOML configuration file |
 | `-v`, `--verbose` | Show PII-safe debug logs (account numbers and local paths remain masked) |
 | `--debug-pii` | Local troubleshooting only; prints unredacted amounts/descriptions to `stderr` |

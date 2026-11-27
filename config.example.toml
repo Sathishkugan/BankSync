@@ -12,11 +12,10 @@ service = "banksync"
 
 [routing.prefixes]
 # Map statement filename prefixes (case-insensitive, matched longest-prefix-first)
-# to a registered bank key: maybank, mae, cimb, gxbank, tng
+# to a registered bank key: maybank, mae, cimb, gxbank
 #
 # Built-in universal defaults already active without needing entries here:
 #   "e" = "cimb"
-#   "t" = "tng"
 #
 # Uncomment and customize the first digit(s) of your own statement filenames:
 # "1" = "maybank"

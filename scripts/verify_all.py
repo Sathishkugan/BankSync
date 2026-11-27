@@ -19,7 +19,6 @@ from config import load_config, resolve_bank_type
 from log_config import configure_logging, safe_filename
 
 EXPECTED_HEADERS = ["Date", "Payee", "Memo", "Amount"]
-UNIMPLEMENTED_BANKS = {"tng"}
 
 
 def run_unit_tests():
@@ -63,7 +62,7 @@ def validate_csv(csv_path):
     return True, f"{row_count} rows, 0600 perms"
 
 
-def run_pdf_regression(test_dir, include_unimplemented=False):
+def run_pdf_regression(test_dir):
     pdf_dir = Path(test_dir)
     if not pdf_dir.is_dir():
         print(f"==> Skipping local PDF regression ('{pdf_dir.name}/' not found).")
@@ -78,7 +77,6 @@ def run_pdf_regression(test_dir, include_unimplemented=False):
     cfg = load_config()
     scratch_dir = pdf_dir / ".verify_tmp"
     passed = 0
-    skipped = 0
     failed = 0
 
     try:
@@ -95,11 +93,6 @@ def run_pdf_regression(test_dir, include_unimplemented=False):
             if not bank_type:
                 print(f"  [FAIL] {masked}: unrecognized prefix (check config.toml)")
                 failed += 1
-                continue
-
-            if bank_type in UNIMPLEMENTED_BANKS and not include_unimplemented:
-                print(f"  [SKIP] {masked} ({bank_type}: parser not implemented yet)")
-                skipped += 1
                 continue
 
             cmd = [
@@ -132,7 +125,7 @@ def run_pdf_regression(test_dir, include_unimplemented=False):
         if scratch_dir.exists():
             shutil.rmtree(scratch_dir)
 
-    print(f"==> PDF summary: {passed} passed, {skipped} skipped, {failed} failed")
+    print(f"==> PDF summary: {passed} passed, {failed} failed")
     return failed == 0
 
 
@@ -152,17 +145,10 @@ def main():
         action="store_true",
         help="Run only synthetic unit tests without scanning local PDFs",
     )
-    parser.add_argument(
-        "--include-unimplemented",
-        action="store_true",
-        help="Do not skip placeholder parsers (tng)",
-    )
     args = parser.parse_args()
 
     unit_ok = run_unit_tests()
-    pdf_ok = True if args.unit_only else run_pdf_regression(
-        args.test_dir, include_unimplemented=args.include_unimplemented
-    )
+    pdf_ok = True if args.unit_only else run_pdf_regression(args.test_dir)
 
     if not (unit_ok and pdf_ok):
         sys.exit(1)
