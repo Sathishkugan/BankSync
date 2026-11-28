@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged_files" ] && exit 0
+
+# 1. Block sensitive folders, local config files, and statement/secret extensions
+if echo "$staged_files" | grep -iE '(^|/)(test_files|input|output|archive|logs|\.debug_output)(/|$)|(^|/)(config\.toml|accounts\.json|\.env(\..*)?|.*\.local\.toml)$|\.(pdf|csv|qif|ofx|qfx|kmy|png|jpg|jpeg|log|tmp|bak|env|key|pem)$'; then
+    echo "BLOCKED: Sensitive data directory, local config, or statement artifact staged for commit." >&2
+    exit 1
+fi
+
+# 2. Scan staged additions for 12-16 digit NRIC/account numbers or hyphenated account patterns
+added_lines=$(git diff --cached --unified=0 | grep -E '^\+' | grep -Ev '^\+\+\+' || true)
+if echo "$added_lines" | grep -qE '(^|[^0-9])([0-9]{12,16}|[0-9]{6}-[0-9]{6}|[0-9]{4}-[0-9]{4}-[0-9]{4})([^0-9]|$)'; then
+    echo "BLOCKED: Possible account number or NRIC detected in staged diff." >&2
+    exit 1
+fi
+
+# 3. Scan staged changes with gitleaks
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "BLOCKED: 'gitleaks' not found in PATH; install gitleaks before committing." >&2
+    exit 1
+fi
+gitleaks protect --staged --redact --verbose

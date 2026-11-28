@@ -1,3 +1,5 @@
+"""PII-safe logging configuration and filename/error redaction helpers."""
+
 import logging
 import re
 import sys
@@ -6,16 +8,19 @@ from pathlib import Path
 LOGGER_ROOT = "banksync"
 
 _STATE = {"debug_pii": False}
-_ACCOUNT_HYPHEN_RE = re.compile(r"(?<!\d)\d{6}-\d{6}(?!\d)")
+_ACCOUNT_HYPHEN_RE = re.compile(
+    r"(?<!\d)(?:\d{6}-\d{6}|\d{4}-\d{4}-\d{4}|\d{3}-\d{6}-\d|\d{2}-\d{7}-\d)(?!\d)"
+)
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{9,}(?!\d)")
 
 
-def _mask_digits(match):
-    val = match.group(0)
-    return f"{val[0]}***{val[-4:]}"
+def _mask_digits(match: re.Match[str]) -> str:
+    digits = "".join(c for c in match.group(0) if c.isdigit())
+    return f"{digits[0]}***{digits[-4:]}"
 
 
-def configure_logging(verbose=False, debug_pii=False):
+def configure_logging(verbose: bool = False, debug_pii: bool = False) -> logging.Logger:
+    """Configure root BankSync logger with PII-safe defaults."""
     _STATE["debug_pii"] = bool(debug_pii)
 
     # Suppress harmless pdfminer font-metadata warnings (e.g. missing FontBBox)
@@ -41,17 +46,20 @@ def configure_logging(verbose=False, debug_pii=False):
     return logger
 
 
-def is_debug_pii():
+def is_debug_pii() -> bool:
+    """Return True when unredacted PII diagnostics are explicitly enabled."""
     return _STATE["debug_pii"]
 
 
-def pii_detail(detail):
+def pii_detail(detail: str) -> str:
+    """Format diagnostic detail only when --debug-pii is active."""
     if _STATE["debug_pii"]:
         return f" [{detail}]"
     return " (re-run with --debug-pii to inspect)"
 
 
-def safe_filename(path_or_name):
+def safe_filename(path_or_name: str | Path) -> str:
+    """Return basename with account-like digit sequences masked unless --debug-pii is enabled."""
     name = Path(path_or_name).name
     if _STATE["debug_pii"]:
         return name

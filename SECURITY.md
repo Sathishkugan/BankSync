@@ -9,10 +9,10 @@ Bank statements contain highly sensitive personally identifiable information (PI
 | Control | Implementation |
 | :--- | :--- |
 | **100% Local Processing** | Zero outbound network requests, zero analytics/telemetry, and a minimal dependency tree (`pdfplumber` + `keyring` + Python standard library). |
-| **Encrypted Credential Storage** | PDF decryption passwords are retrieved on demand from the OS keyring (`KWallet`, `GNOME Keyring`, `macOS Keychain`, or `Windows Credential Manager`) and are never written to disk or logged. |
-| **Owner-Only Permissions & Atomic Writes** | Output CSVs are created in the target directory as `0600` temporary files, flushed with `os.fsync()`, and swapped atomically via `os.replace()`. `scripts/watcher.sh` enforces `umask 077`, locks `input/`, `output/`, and `archive/` to `0700`, and immediately `chmod 600`s incoming PDFs. |
-| **PII-Safe Logging by Default** | Account numbers in filenames, local `/home/<user>` paths, raw transaction descriptions, and monetary amounts are omitted or masked in standard logs and `ValueError` messages. Unredacted diagnostics require `--debug-pii` and emit a prominent warning. |
-| **Mathematical Integrity Checks** | Parsers reconcile extracted transactions against running balances and printed bank summary totals using exact `Decimal` arithmetic so layout changes fail loudly rather than silently dropping transactions. |
+| **Encrypted Credential Storage** | PDF decryption passwords are retrieved on demand from the OS keyring (`KWallet`, `GNOME Keyring`, `macOS Keychain`, or `Windows Credential Manager`) only when a PDF raises `PDFPasswordIncorrect`, and are never written to disk or logged. |
+| **Owner-Only Permissions & Atomic Writes** | Output CSVs are created in the target directory as `0600` temporary files, flushed with `os.fsync()`, swapped atomically via `os.replace()`, and directory-synced. `scripts/watcher.sh` enforces `umask 077`, locks `input/`, `output/`, and `archive/` to `0700`, rejects symlinks, verifies `application/pdf` MIME types, and immediately `chmod 600`s incoming PDFs. |
+| **PII-Safe Logging by Default** | Account numbers in filenames, local `/home/<user>` paths, raw transaction descriptions, raw exception strings, and monetary amounts are omitted or masked in standard logs and error messages. Unredacted diagnostics require `--debug-pii` and emit a prominent warning. |
+| **Mathematical Integrity Checks** | Parsers reconcile extracted transactions against running balances and printed bank summary totals using exact `Decimal` arithmetic and calendar date validation so layout changes or truncated PDFs fail loudly rather than silently dropping transactions. |
 
 ---
 
@@ -20,8 +20,8 @@ Bank statements contain highly sensitive personally identifiable information (PI
 
 - **Lock down data directories:** Keep `input/`, `output/`, and `archive/` at `0700`, keep `config.toml` at `0600`, and use full-disk encryption (LUKS, FileVault, or BitLocker).
 - **Never share `--debug-pii` output verbatim:** If a bank changes its PDF layout and you need help debugging, manually redact all account numbers, names, references, and balances before sharing any snippet.
-- **Never commit personal files:** `test_files/`, `input/`, `output/`, `archive/`, `config.toml`, `.debug_output/`, and all `*.pdf` / `*.csv` files are gitignored. Never use `git add -f`.
-- **Use the dev debugger with care:** `tools/debugger.py` prints raw statement lines to your terminal and (with `--image`) saves `0600` table-debug PNGs inside `.debug_output/`, wiping them automatically on exit unless `--keep` is passed. If you use `--keep`, delete `.debug_output/` immediately after inspection.
+- **Never commit personal files:** `test_files/`, `input/`, `output/`, `archive/`, `logs/`, `config.toml`, `.debug_output/`, and all `*.pdf` / `*.csv` files are gitignored. Never use `git add -f`.
+- **Use the dev debugger with care:** `tools/debugger.py` prints raw statement lines/words to your terminal and (with `--image`) saves `0600` table-debug PNGs inside `.debug_output/`, wiping them automatically on exit unless `--keep` is passed. If you use `--keep`, delete `.debug_output/` immediately after inspection.
 
 ---
 
@@ -29,7 +29,11 @@ Bank statements contain highly sensitive personally identifiable information (PI
 
 Before pushing any commit:
 
-1. **Local `pre-commit` hook:** Blocks sensitive folders, financial file extensions, and 12-digit / hyphenated account patterns, and runs `gitleaks protect --staged`.
+1. **Install the tracked `pre-commit` hook:** Blocks sensitive folders, local config files, financial extensions, and 12–16 digit / hyphenated account patterns, and runs `gitleaks protect --staged`:
+   ```bash
+   cp scripts/pre-commit .git/hooks/pre-commit
+   chmod 700 .git/hooks/pre-commit
+   ```
 2. **Signed commits:** All commits should be SSH-signed (`commit.gpgsign = true`).
 3. **Dependency audits:** Pin exact versions in `requirements.txt` and audit upgrades in an isolated virtual environment:
    ```bash

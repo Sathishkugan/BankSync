@@ -1,8 +1,22 @@
+"""Bank parser registry mapping configured bank keys to parser callables."""
+
+from collections.abc import Callable
+from typing import TypedDict
+
 from .cimb import parse_cimb
 from .gxbank import parse_gxbank
 from .maybank import parse_maybank_family
 
-BANK_REGISTRY = {
+
+class BankEntry(TypedDict):
+    """Metadata and parser entry for a supported bank."""
+
+    label: str
+    parser: Callable[..., list[dict[str, str]]]
+    default_prefixes: tuple[str, ...]
+
+
+BANK_REGISTRY: dict[str, BankEntry] = {
     "maybank": {
         "label": "Maybank Main",
         "parser": parse_maybank_family,
@@ -25,4 +39,4 @@ BANK_REGISTRY = {
     },
 }
 
-__all__ = ["BANK_REGISTRY"]
+__all__ = ["BANK_REGISTRY", "BankEntry"]

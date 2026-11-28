@@ -1,14 +1,45 @@
+"""Maybank and MAE statement parser using zoned text flow and Decimal checksums."""
+
 import logging
 import re
+from datetime import date
 from decimal import Decimal
+from typing import Any
 
 from log_config import pii_detail
 
+from ._common import ZERO, build_csv_row, format_iso_date, infer_statement_year
+
 logger = logging.getLogger("banksync.parsers.maybank")
-ZERO = Decimal("0.00")
+
+_TX_LINE_RE = re.compile(
+    r"^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(?:(.*?)\s+)?([\d,]*\.\d{2})\s*([+-])\s+(-?[\d,]*\.\d{2}[+-]?)$"
+)
+_HEADER_DATE_RE = re.compile(r"\b(\d{2})/(\d{2})/(\d{2,4})\b")
+_BEGINNING_BAL_RE = re.compile(
+    r"(?:BEGINNING\s+BALANCE|BAKI\s+AWAL)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)",
+    re.IGNORECASE,
+)
+_ENDING_BAL_RE = re.compile(
+    r"(?:ENDING\s+BALANCE|BAKI\s+AKHIR)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)",
+    re.IGNORECASE,
+)
+_SUMMARY_TOTAL_RE = re.compile(
+    r"(?:TOTAL|JUMLAH)\s+(CREDIT|KREDIT|DEBIT)\s*:?\s*(?:RM\s*)?([\d,]*\.\d{2})",
+    re.IGNORECASE,
+)
+
+_PAGE_FOOTER_TRIGGERS = ("PERHATIAN/NOTE", "PERHATION/NOTE", "(1)SEMUA")
+_NO_TX_TRIGGERS = ("NOTRANSACTION", "TIADAURUSNIAGA", "NOACTIVITY")
+_IGNORE_INSIDE_ZONE = (
+    "BEGINNINGBALANCE",
+    "BALANCEBROUGHTFORWARD",
+    "BAKIAWAL",
+    "BAKIDIBAWAKEHADAPAN",
+)
 
 
-def _parse_signed_decimal(raw_str):
+def _parse_signed_decimal(raw_str: str) -> Decimal:
     s = raw_str.strip().replace(",", "")
     if s.endswith("-"):
         s = f"-{s[:-1]}"
@@ -22,64 +53,47 @@ def _parse_signed_decimal(raw_str):
     return ZERO if val == ZERO else val
 
 
-def _normalize_date(raw_date, stmt_year, stmt_month):
+def _normalize_date(raw_date: str, stmt_year: int | None, stmt_month: int | None) -> str:
     parts = raw_date.split("/")
     day, month = int(parts[0]), int(parts[1])
     if len(parts) == 3:
         yr = int(parts[2])
         year = yr if len(parts[2]) == 4 else 2000 + yr
     else:
-        if stmt_year is None:
-            raise ValueError(
-                f"Found DD/MM date '{raw_date}' but could not detect "
-                "Statement Date year from page 1."
-            )
-        year = stmt_year - 1 if (stmt_month is not None and month > stmt_month) else stmt_year
-    return f"{year:04d}-{month:02d}-{day:02d}"
+        year = infer_statement_year(month, stmt_year, stmt_month, raw_date)
+    return format_iso_date(year, month, day, raw_date)
 
 
-def parse_maybank_family(pdf, label="Maybank"):
+def _detect_header_date(line: str) -> tuple[int, int] | None:
+    """Extract a valid (year, month) from page 1 header lines, preferring the end of a range."""
+    candidates: list[tuple[int, int]] = []
+    for match in _HEADER_DATE_RE.finditer(line):
+        day = int(match.group(1))
+        month = int(match.group(2))
+        raw_yr = match.group(3)
+        year = int(raw_yr) if len(raw_yr) == 4 else 2000 + int(raw_yr)
+        try:
+            date(year, month, day)
+        except ValueError:
+            continue
+        candidates.append((year, month))
+    return candidates[-1] if candidates else None
+
+
+def parse_maybank_family(pdf: Any, label: str = "Maybank") -> list[dict[str, str]]:
+    """Parse a Maybank or MAE PDF statement and verify running and summary balances."""
     logger.info("Parsing %s via zoned text flow + Decimal checksums", label)
-    transactions = []
-    current_tx = None
+    transactions: list[dict[str, Any]] = []
+    current_tx: dict[str, Any] | None = None
 
-    tx_line_pattern = re.compile(
-        r"^(\d{2}/\d{2}(?:/\d{2,4})?)\s+(.*?)\s+([\d,]*\.\d{2})\s*([+-])\s+(-?[\d,]*\.\d{2}[+-]?)$"
-    )
-    header_date_pattern = re.compile(r"\b(\d{2})/(\d{2})/(\d{2,4})\b")
-    beginning_bal_pattern = re.compile(
-        r"(?:BEGINNING\s+BALANCE|BAKI\s+AWAL)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)",
-        re.IGNORECASE,
-    )
-    ending_bal_pattern = re.compile(
-        r"(?:ENDING\s+BALANCE|BAKI\s+AKHIR)\s*:?\s*(?:RM\s*)?(-?[\d,]*\.\d{2}[+-]?)",
-        re.IGNORECASE,
-    )
-    summary_total_pattern = re.compile(
-        r"(?:TOTAL|JUMLAH)\s+(CREDIT|KREDIT|DEBIT)\s*:?\s*(?:RM\s*)?([\d,]*\.\d{2})",
-        re.IGNORECASE,
-    )
-
-    page_footer_triggers = ["PERHATIAN/NOTE", "PERHATION/NOTE", "(1)SEMUA"]
-    statement_end_triggers = [
-        "ENDINGBALANCE",
-        "BAKIAKHIR",
-        "TOTALDEBIT",
-        "JUMLAHDEBIT",
-        "TOTALCREDIT",
-        "JUMLAHKREDIT",
-    ]
-    no_tx_triggers = ["NOTRANSACTION", "TIADAURUSNIAGA", "NOACTIVITY"]
-    ignore_inside_zone = ["BEGINNINGBALANCE", "BALANCEBROUGHTFORWARD"]
-
-    stmt_year = None
-    stmt_month = None
-    beginning_balance = None
-    ending_balance = None
+    stmt_year: int | None = None
+    stmt_month: int | None = None
+    beginning_balance: Decimal | None = None
+    ending_balance: Decimal | None = None
     statement_ended = False
     saw_tx_zone = False
     saw_no_tx_notice = False
-    summary_totals = {}
+    summary_totals: dict[str, Decimal] = {}
 
     for page_idx, page in enumerate(pdf.pages):
         if statement_ended and len(summary_totals) >= 2 and ending_balance is not None:
@@ -95,15 +109,15 @@ def parse_maybank_family(pdf, label="Maybank"):
 
             compact_line = line.upper().replace(" ", "")
 
-            if any(marker in compact_line for marker in no_tx_triggers):
+            if any(marker in compact_line for marker in _NO_TX_TRIGGERS):
                 saw_no_tx_notice = True
 
-            for match in summary_total_pattern.finditer(line):
+            for match in _SUMMARY_TOTAL_RE.finditer(line):
                 kind = "CREDIT" if match.group(1).upper() in ("CREDIT", "KREDIT") else "DEBIT"
                 summary_totals[kind] = _parse_signed_decimal(match.group(2))
 
             if ending_balance is None:
-                eb_match = ending_bal_pattern.search(line)
+                eb_match = _ENDING_BAL_RE.search(line)
                 if eb_match:
                     ending_balance = _parse_signed_decimal(eb_match.group(1))
 
@@ -111,11 +125,9 @@ def parse_maybank_family(pdf, label="Maybank"):
                 continue
 
             if page_idx == 0 and not in_transaction_zone and stmt_year is None:
-                hd_match = header_date_pattern.search(line)
-                if hd_match:
-                    stmt_month = int(hd_match.group(2))
-                    raw_yr = hd_match.group(3)
-                    stmt_year = int(raw_yr) if len(raw_yr) == 4 else 2000 + int(raw_yr)
+                detected_date = _detect_header_date(line)
+                if detected_date is not None:
+                    stmt_year, stmt_month = detected_date
 
             if not in_transaction_zone:
                 if "ENTRYDATE" in compact_line:
@@ -123,7 +135,11 @@ def parse_maybank_family(pdf, label="Maybank"):
                     saw_tx_zone = True
                 continue
 
-            if any(trigger in compact_line for trigger in statement_end_triggers):
+            is_statement_end = (
+                _ENDING_BAL_RE.search(line) is not None
+                or _SUMMARY_TOTAL_RE.search(line) is not None
+            )
+            if is_statement_end:
                 if current_tx:
                     transactions.append(current_tx)
                     current_tx = None
@@ -131,30 +147,30 @@ def parse_maybank_family(pdf, label="Maybank"):
                 statement_ended = True
                 continue
 
-            if any(trigger in compact_line for trigger in page_footer_triggers):
+            if any(trigger in compact_line for trigger in _PAGE_FOOTER_TRIGGERS):
                 in_transaction_zone = False
                 continue
 
-            if any(ignore in compact_line for ignore in ignore_inside_zone):
+            if any(ignore in compact_line for ignore in _IGNORE_INSIDE_ZONE):
                 if beginning_balance is None:
-                    bb_match = beginning_bal_pattern.search(line)
+                    bb_match = _BEGINNING_BAL_RE.search(line)
                     if bb_match:
                         beginning_balance = _parse_signed_decimal(bb_match.group(1))
                 continue
 
-            tx_match = tx_line_pattern.match(line)
+            tx_match = _TX_LINE_RE.match(line)
             if tx_match:
                 if current_tx:
                     transactions.append(current_tx)
 
                 raw_date = tx_match.group(1)
-                first_desc_line = tx_match.group(2).strip()
+                first_desc_line = (tx_match.group(2) or "").strip()
                 amount = _parse_signed_decimal(f"{tx_match.group(3)}{tx_match.group(4)}")
                 balance = _parse_signed_decimal(tx_match.group(5))
 
                 current_tx = {
                     "Date": _normalize_date(raw_date, stmt_year, stmt_month),
-                    "desc_lines": [first_desc_line],
+                    "desc_lines": [first_desc_line] if first_desc_line else [],
                     "amount": amount,
                     "balance": balance,
                 }
@@ -187,6 +203,14 @@ def parse_maybank_family(pdf, label="Maybank"):
         )
 
     # 1. Row-by-row running balance verification
+    has_full_summary = (
+        ending_balance is not None and "CREDIT" in summary_totals and "DEBIT" in summary_totals
+    )
+    if beginning_balance is None and not has_full_summary:
+        raise ValueError(
+            f"Could not detect {label} BEGINNING BALANCE or full summary totals for verification."
+        )
+
     prev_balance = beginning_balance
     for idx, tx in enumerate(transactions, start=1):
         if prev_balance is not None:
@@ -225,13 +249,13 @@ def parse_maybank_family(pdf, label="Maybank"):
         raise ValueError(f"{label} TOTAL DEBIT checksum failed{pii_detail(detail)}")
 
     logger.debug(
-        "%s checksums passed (%d transactions across %d pages)",
+        "%s checksums passed (%d transaction(s) across %d page(s))",
         label,
         len(transactions),
         len(pdf.pages),
     )
 
-    final_data = []
+    final_data: list[dict[str, str]] = []
     for tx in transactions:
         lines = tx.pop("desc_lines")
 
@@ -245,13 +269,6 @@ def parse_maybank_family(pdf, label="Maybank"):
             payee = ""
             memo = ""
 
-        final_data.append(
-            {
-                "Date": tx["Date"],
-                "Payee": payee,
-                "Memo": memo,
-                "Amount": f"{tx['amount']:.2f}",
-            }
-        )
+        final_data.append(build_csv_row(tx["Date"], payee, memo, tx["amount"]))
 
     return final_data

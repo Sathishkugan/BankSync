@@ -1,3 +1,7 @@
+import contextlib
+import io
+import os
+import stat
 import sys
 import tempfile
 import textwrap
@@ -5,15 +9,24 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
+from keyring.errors import KeyringError
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfminer.pdfparser import PDFSyntaxError
+from pdfplumber.utils.exceptions import PdfminerException
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from config import load_config, resolve_bank_type
-from log_config import configure_logging, safe_filename
+from log_config import configure_logging, pii_detail, safe_filename
+from parser import main as cli_main
+from parser import process_statement
 from parsers.cimb import _is_cimb_ref_token, _split_cimb_payee_memo, parse_cimb
 from parsers.gxbank import _is_memo_color, _join_wrapped_lines, parse_gxbank
-from parsers.maybank import _normalize_date, _parse_signed_decimal
+from parsers.maybank import _normalize_date, _parse_signed_decimal, parse_maybank_family
+from pdf_io import open_pdf
 
 
 class TestLogConfig(unittest.TestCase):
@@ -37,8 +50,25 @@ class TestLogConfig(unittest.TestCase):
             "eStatement_2026-10-31.pdf",
         )
 
+    def test_safe_filename_additional_patterns_and_debug_pii(self):
+        grouped_acct = "-".join(("41" + "11", "22" + "22", "33" + "33"))
+        ten_digit_hyphen = "512-345678-9"
+        self.assertEqual(safe_filename(f"{grouped_acct}.pdf"), "4***3333.pdf")
+        self.assertEqual(safe_filename(f"{ten_digit_hyphen}.pdf"), "5***6789.pdf")
+
+        configure_logging(verbose=False, debug_pii=True)
+        self.assertEqual(safe_filename(f"/mnt/vault/{grouped_acct}.pdf"), f"{grouped_acct}.pdf")
+
+    def test_pii_detail_redaction(self):
+        self.assertEqual(pii_detail("amt=10.00"), " (re-run with --debug-pii to inspect)")
+        configure_logging(verbose=False, debug_pii=True)
+        self.assertEqual(pii_detail("amt=10.00"), " [amt=10.00]")
+
 
 class TestMaybankHelpers(unittest.TestCase):
+    def setUp(self):
+        configure_logging(verbose=False, debug_pii=False)
+
     def test_parse_signed_decimal(self):
         self.assertEqual(_parse_signed_decimal("1,234.50+"), Decimal("1234.50"))
         self.assertEqual(_parse_signed_decimal(".50-"), Decimal("-0.50"))
@@ -51,8 +81,102 @@ class TestMaybankHelpers(unittest.TestCase):
         # December transaction on a January statement rolls back one year
         self.assertEqual(_normalize_date("31/12", 2026, 1), "2025-12-31")
 
+        with self.assertRaises(ValueError):
+            _normalize_date("31/02/2026", None, None)
+        with self.assertRaises(ValueError):
+            _normalize_date("15/09", None, None)
+
+    def test_maybank_multipage_cross_year_and_checksums(self):
+        page1 = textwrap.dedent(
+            """\
+            STATEMENT PERIOD: 15/12/25 - 14/01/26
+            ENTRY DATE TRANSACTION DESCRIPTION AMOUNT BALANCE
+            BEGINNING BALANCE 100.00
+            31/12 FPX PAYMENT 25.50- 74.50
+            ACME COFFEE
+            REF 101
+            PERHATIAN/NOTE
+            Ignored footer text"""
+        )
+        page2 = textwrap.dedent(
+            """\
+            ENTRY DATE TRANSACTION DESCRIPTION AMOUNT BALANCE
+            05/01 DUITNOW CR 50.00+ 124.50
+            ALICE TAN
+            TOTAL DEBIT REFERENCE
+            ENDING BALANCE 124.50
+            TOTAL CREDIT : 50.00
+            TOTAL DEBIT : 25.50"""
+        )
+        fake_pdf = SimpleNamespace(
+            pages=[
+                SimpleNamespace(extract_text=lambda: page1),
+                SimpleNamespace(extract_text=lambda: page2),
+            ]
+        )
+        rows = parse_maybank_family(fake_pdf, label="MAE")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows[0],
+            {
+                "Date": "2025-12-31",
+                "Payee": "ACME COFFEE",
+                "Memo": "FPX PAYMENT REF 101",
+                "Amount": "-25.50",
+            },
+        )
+        self.assertEqual(
+            rows[1],
+            {
+                "Date": "2026-01-05",
+                "Payee": "ALICE TAN",
+                "Memo": "DUITNOW CR TOTAL DEBIT REFERENCE",
+                "Amount": "50.00",
+            },
+        )
+
+    def test_maybank_empty_statement_and_checksum_errors(self):
+        empty_page = textwrap.dedent(
+            """\
+            STATEMENT DATE : 31/01/26
+            ENTRY DATE TRANSACTION DESCRIPTION AMOUNT BALANCE
+            BEGINNING BALANCE 250.00
+            NO TRANSACTION FOR THIS PERIOD
+            ENDING BALANCE 250.00
+            TOTAL CREDIT : 0.00
+            TOTAL DEBIT : 0.00"""
+        )
+        fake_empty = SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: empty_page)])
+        self.assertEqual(parse_maybank_family(fake_empty, label="Maybank Main"), [])
+
+        bad_empty = empty_page.replace("ENDING BALANCE 250.00", "ENDING BALANCE 260.00")
+        with self.assertRaises(ValueError):
+            parse_maybank_family(
+                SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: bad_empty)]),
+                label="Maybank Main",
+            )
+
+        bad_row_page = textwrap.dedent(
+            """\
+            STATEMENT DATE : 31/01/26
+            ENTRY DATE TRANSACTION DESCRIPTION AMOUNT BALANCE
+            BEGINNING BALANCE 100.00
+            05/01/26 FPX PAYMENT 20.00- 75.00
+            ENDING BALANCE 75.00"""
+        )
+        with self.assertRaises(ValueError) as ctx:
+            parse_maybank_family(
+                SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: bad_row_page)]),
+                label="Maybank Main",
+            )
+        self.assertNotIn("75.00", str(ctx.exception))
+        self.assertIn("--debug-pii", str(ctx.exception))
+
 
 class TestCimbTemplates(unittest.TestCase):
+    def setUp(self):
+        configure_logging(verbose=False, debug_pii=False)
+
     def test_ref_token_detection(self):
         self.assertTrue(_is_cimb_ref_token("ctt2rjthm05tc08bede0"))
         self.assertFalse(_is_cimb_ref_token("SDN BHD"))
@@ -170,8 +294,50 @@ class TestCimbTemplates(unittest.TestCase):
             ("ACME MART KL", "MYDEBIT PURCHASE 5289****1234"),
         )
 
+    def test_cimb_tax_malay_labels_and_transfer_to_cimb_islamic(self):
+        page = textwrap.dedent(
+            """\
+            Tarikh Diskripsi No. Rujukan Pengeluaran Deposit Cukai Baki
+            BAKI PEMBUKAAN 100.00
+            03/02/2026 DUITNOW TO ACCOUNT 10.00 1.00 89.00
+            Transfer
+            CIMB ISLAMIC RECIPIENT
+            04/02/2026 SERVICE REFUND 20.00 0.00 109.00
+            BAKI PENUTUP 109.00"""
+        )
+        rows = parse_cimb(SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: page)]))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["Payee"], "CIMB ISLAMIC RECIPIENT")
+        self.assertEqual(rows[0]["Amount"], "-11.00")
+        self.assertIn("(Tax: 1.00)", rows[0]["Memo"])
+        self.assertEqual(rows[1]["Amount"], "20.00")
+
+    def test_cimb_truncated_statement_and_empty_checks(self):
+        truncated = textwrap.dedent(
+            """\
+            Date Description Balance
+            OPENING BALANCE 100.00
+            01/02/2026 ATM WITHDRAWAL 20.00 80.00"""
+        )
+        with self.assertRaises(ValueError):
+            parse_cimb(SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: truncated)]))
+
+        empty_stmt = textwrap.dedent(
+            """\
+            Date Description Balance
+            OPENING BALANCE 100.00
+            CLOSING BALANCE 100.00"""
+        )
+        self.assertEqual(
+            parse_cimb(SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: empty_stmt)])),
+            [],
+        )
+
 
 class TestConfigRouting(unittest.TestCase):
+    def setUp(self):
+        configure_logging(verbose=False, debug_pii=False)
+
     def test_longest_prefix_first_and_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "config.toml"
@@ -186,6 +352,7 @@ class TestConfigRouting(unittest.TestCase):
             self.assertEqual(resolve_bank_type("1600_stmt.pdf", cfg["prefixes"]), "mae")
             self.assertEqual(resolve_bank_type("1400_stmt.pdf", cfg["prefixes"]), "maybank")
             self.assertEqual(resolve_bank_type("eStatement.pdf", cfg["prefixes"]), "cimb")
+            self.assertEqual(resolve_bank_type("any.pdf", cfg["prefixes"], "CIMB"), "cimb")
 
     def test_unknown_bank_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -195,10 +362,41 @@ class TestConfigRouting(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_config(cfg_path)
 
+    def test_config_error_paths_and_permission_warning(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with self.assertRaises(FileNotFoundError):
+                load_config(tmp_path / "missing.toml")
+            with self.assertRaises(ValueError):
+                load_config(tmp_path)
+
+            bad_toml = tmp_path / "bad.toml"
+            bad_toml.write_text("[routing\n", encoding="utf-8")
+            bad_toml.chmod(0o600)
+            with self.assertRaises(ValueError):
+                load_config(bad_toml)
+
+            bad_type = tmp_path / "bad_type.toml"
+            bad_type.write_text('[routing.prefixes]\n"1" = 123\n', encoding="utf-8")
+            bad_type.chmod(0o600)
+            with self.assertRaises(TypeError):
+                load_config(bad_type)
+
+            broad_cfg = tmp_path / "broad.toml"
+            broad_cfg.write_text('[keyring]\nservice = "custom"\n', encoding="utf-8")
+            broad_cfg.chmod(0o644)
+            with self.assertLogs("banksync.config", level="WARNING") as logs:
+                cfg = load_config(broad_cfg)
+            self.assertEqual(cfg["keyring_service"], "custom")
+            self.assertTrue(any("0600" in msg for msg in logs.output))
+
 
 class TestGxBankParser(unittest.TestCase):
     PRIMARY_RGB = (0.157, 0.204, 0.529)
     MEMO_RGB = (0.663, 0.682, 0.812)
+
+    def setUp(self):
+        configure_logging(verbose=False, debug_pii=False)
 
     def _w(self, text, x0, top, color=None, width=None):
         w = width if width is not None else max(len(text) * 5.0, 10.0)
@@ -359,6 +557,160 @@ class TestGxBankParser(unittest.TestCase):
                 "Amount": "0.05",
             },
         )
+
+    def test_gxbank_empty_statement_and_error_guards(self):
+        empty_words = [
+            self._w("October", 30, 40),
+            self._w("2026", 75, 40),
+            *self._header_words(110),
+            self._w("1", 30, 140),
+            self._w("Oct", 40, 140),
+            self._w("2026", 60, 140),
+            self._w("Opening", 95, 140),
+            self._w("balance", 140, 140),
+            self._w("100.00", 580, 140),
+            self._w("No", 95, 170),
+            self._w("transactions", 115, 170),
+            self._w("0.00", 305, 190),
+            self._w("0.00", 390, 190),
+            self._w("0.00", 490, 190),
+            self._w("100.00", 580, 190),
+        ]
+        self.assertEqual(
+            parse_gxbank(
+                SimpleNamespace(pages=[SimpleNamespace(extract_words=lambda **_: empty_words)])
+            ),
+            [],
+        )
+
+        # Continuation line with two populated amount columns must fail loudly
+        bad_cont = [
+            self._w("October", 30, 40),
+            self._w("2026", 75, 40),
+            *self._header_words(110),
+            self._w("1", 30, 140),
+            self._w("Oct", 40, 140),
+            self._w("2026", 60, 140),
+            self._w("Opening", 95, 140),
+            self._w("balance", 140, 140),
+            self._w("100.00", 580, 140),
+            self._w("2", 30, 170),
+            self._w("Oct", 42, 170),
+            self._w("MERCHANT", 95, 170),
+            self._w("50.00", 305, 182),
+            self._w("-10.00", 390, 182),
+            self._w("90.00", 580, 182),
+        ]
+        with self.assertRaises(ValueError):
+            parse_gxbank(
+                SimpleNamespace(pages=[SimpleNamespace(extract_words=lambda **_: bad_cont)])
+            )
+
+
+class TestPdfIoAndCli(unittest.TestCase):
+    def setUp(self):
+        configure_logging(verbose=False, debug_pii=False)
+
+    def test_open_pdf_distinguishes_corrupt_vs_encrypted(self):
+        corrupt_exc = PdfminerException(PDFSyntaxError("No /Root object!"))
+        with (
+            patch("pdf_io.pdfplumber.open", side_effect=corrupt_exc),
+            patch("pdf_io.keyring.get_password") as mock_kr,
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                open_pdf("broken.pdf", "cimb", "banksync")
+            self.assertIn("not a valid or readable PDF", str(ctx.exception))
+            mock_kr.assert_not_called()
+
+        enc_exc = PdfminerException(PDFPasswordIncorrect())
+        with (
+            patch("pdf_io.pdfplumber.open", side_effect=enc_exc),
+            patch("pdf_io.keyring.get_password", return_value=None),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                open_pdf("eStatement20260101-123456789.pdf", "cimb", "banksync")
+            self.assertIn("keyring set banksync cimb", str(ctx.exception))
+            self.assertIn("1***6789", str(ctx.exception))
+
+        fake_pdf = SimpleNamespace(close=lambda: None)
+        with (
+            patch("pdf_io.pdfplumber.open", side_effect=[enc_exc, fake_pdf]),
+            patch("pdf_io.keyring.get_password", return_value="secret"),
+        ):
+            self.assertIs(open_pdf("locked.pdf", "cimb", "banksync"), fake_pdf)
+
+        with (
+            patch("pdf_io.pdfplumber.open", side_effect=[enc_exc, enc_exc]),
+            patch("pdf_io.keyring.get_password", return_value="wrong"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                open_pdf("locked.pdf", "cimb", "banksync")
+            self.assertIn("Incorrect keyring password", str(ctx.exception))
+
+        with (
+            patch("pdf_io.pdfplumber.open", side_effect=enc_exc),
+            patch("pdf_io.keyring.get_password", side_effect=KeyringError("locked")),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                open_pdf("locked.pdf", "cimb", "banksync")
+            self.assertIn("OS keyring unavailable", str(ctx.exception))
+
+    def test_process_statement_atomic_permissions_dry_run_and_cli(self):
+        cimb_text = textwrap.dedent(
+            """\
+            Date Description Balance
+            OPENING BALANCE 100.00
+            01/02/2026 ATM WITHDRAWAL 20.00 80.00
+            CLOSING BALANCE 80.00"""
+        )
+        fake_pdf = SimpleNamespace(
+            pages=[SimpleNamespace(extract_text=lambda: cimb_text)],
+            close=lambda: None,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            pdf_file = tmp_path / "eStatement20260201-123456789.pdf"
+            pdf_file.write_bytes(b"%PDF-1.4\n")
+            out_dir = tmp_path / "out"
+
+            with patch("parser.open_pdf", return_value=fake_pdf):
+                dry_res = process_statement(pdf_file, out_dir, dry_run=True)
+                self.assertIsNone(dry_res)
+                self.assertFalse(out_dir.exists())
+
+                out_csv = process_statement(pdf_file, out_dir)
+
+            if out_csv is None:
+                self.fail("Expected CSV path from process_statement()")
+            self.assertTrue(out_csv.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(out_csv.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+            raw = out_csv.read_bytes()
+            self.assertNotIn(b"\r\n", raw)
+            self.assertEqual(
+                raw.decode("utf-8"),
+                "Date,Payee,Memo,Amount\n2026-02-01,ATM WITHDRAWAL,,-20.00\n",
+            )
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+
+            # Output path pointing to a regular file must fail cleanly
+            not_a_dir = tmp_path / "regular_file"
+            not_a_dir.write_text("x", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                process_statement(pdf_file, not_a_dir)
+
+            # CLI exit codes and PII-safe unexpected exception handling
+            stderr_buf = io.StringIO()
+            with (
+                patch("parser.process_statement", side_effect=RuntimeError("/secret/path/12345")),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = cli_main([str(pdf_file), str(out_dir)])
+            self.assertEqual(rc, 1)
+            self.assertNotIn("/secret/path", stderr_buf.getvalue())
+            self.assertIn("Unexpected RuntimeError", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

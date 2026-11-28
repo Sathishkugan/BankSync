@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "banksync"
+version = "1.0.0"
+description = "Offline-first Malaysian bank statement PDF-to-CSV converter for KMyMoney"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Sathishkugan" }]
+requires-python = ">=3.11"
+classifiers = [
+    "License :: Other/Proprietary License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Office/Business :: Financial :: Accounting",
+]
+dependencies = [
+    "keyring==25.7.0",
+    "pdfplumber==0.11.11",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.13",
+    "pip-audit>=2.7",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+banksync = "parser:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["config", "log_config", "parser", "pdf_io"]
+packages = ["parsers"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true

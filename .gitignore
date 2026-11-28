@@ -1,8 +1,13 @@
-# Python & IDE
+# Python, packaging & tooling
 venv/
 __pycache__/
 *.py[cod]
+build/
+dist/
+*.egg-info/
+.mypy_cache/
 .pytest_cache/
+.ruff_cache/
 .vscode/
 .debug_output/
 
@@ -20,16 +25,25 @@ logs/
 *.CSV
 *.qif
 *.QIF
+*.ofx
+*.OFX
+*.qfx
+*.QFX
+*.kmy
+*.KMY
 *.png
 *.jpg
 *.jpeg
+*.log
 *.tmp
 *.bak
 
 # Local secrets or config overrides
 .env
+.env.*
 *.env
 accounts.json
 config.toml
+*.local.toml
 *.key
 *.pem

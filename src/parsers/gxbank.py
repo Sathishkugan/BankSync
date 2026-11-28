@@ -1,12 +1,21 @@
+"""GXBank statement parser using color-aware word extraction and 4-way Decimal checksums."""
+
 import logging
 import re
 from decimal import Decimal
+from typing import Any
 
 from log_config import pii_detail
 
-logger = logging.getLogger("banksync.parsers.gxbank")
+from ._common import (
+    ZERO,
+    build_csv_row,
+    format_iso_date,
+    infer_statement_year,
+    normalize_decimal,
+)
 
-ZERO = Decimal("0.00")
+logger = logging.getLogger("banksync.parsers.gxbank")
 
 _MONTH_MAP = {
     "jan": 1,
@@ -58,7 +67,6 @@ _STATEMENT_END_TRIGGERS = (
     "THEENTRIESANDBALANCE",
     "FORMOREHELP",
 )
-_PAGE_FOOTER_TRIGGERS = ("GXBANKBERHAD",)
 _NO_TX_TRIGGERS = (
     "NOTRANSACTION",
     "TIADAURUSNIAGA",
@@ -66,20 +74,20 @@ _NO_TX_TRIGGERS = (
 )
 
 
-def _is_memo_color(color):
+def _is_memo_color(color: object) -> bool:
     """Return True for GXBank's light lavender/grey memo color (#a7acce family)."""
     if color is None:
         return False
     if isinstance(color, (int, float)):
-        return color >= 0.45
-    if isinstance(color, (list, tuple)):
+        return float(color) >= 0.45
+    if isinstance(color, (list, tuple)) and all(isinstance(c, (int, float)) for c in color):
         if len(color) == 1:
-            return color[0] >= 0.45
+            return float(color[0]) >= 0.45
         if len(color) == 3:
-            r, g, b = color
+            r, g, b = (float(c) for c in color)
             return (0.299 * r + 0.587 * g + 0.114 * b) >= 0.45
         if len(color) == 4:
-            c, m, y, k = color
+            c, m, y, k = (float(v) for v in color)
             r = (1.0 - c) * (1.0 - k)
             g = (1.0 - m) * (1.0 - k)
             b = (1.0 - y) * (1.0 - k)
@@ -87,13 +95,8 @@ def _is_memo_color(color):
     return False
 
 
-def _parse_decimal(raw_str):
-    val = Decimal(raw_str.strip().replace(",", ""))
-    return ZERO if val == ZERO else val
-
-
-def _join_wrapped_lines(lines):
-    joined = []
+def _join_wrapped_lines(lines: list[str]) -> str:
+    joined: list[str] = []
     for raw in lines:
         part = raw.strip()
         if not part:
@@ -105,9 +108,11 @@ def _join_wrapped_lines(lines):
     return " ".join(joined)
 
 
-def _group_words_into_lines(words, y_tolerance=3.0):
+def _group_words_into_lines(
+    words: list[dict[str, Any]], y_tolerance: float = 3.0
+) -> list[dict[str, Any]]:
     sorted_words = sorted(words, key=lambda w: (w["top"], w["x0"]))
-    lines = []
+    lines: list[dict[str, Any]] = []
     for word in sorted_words:
         if not lines or abs(word["top"] - lines[-1]["top"]) > y_tolerance:
             lines.append({"top": word["top"], "words": [word]})
@@ -118,7 +123,7 @@ def _group_words_into_lines(words, y_tolerance=3.0):
     return lines
 
 
-def _detect_column_bounds(line_words):
+def _detect_column_bounds(line_words: list[dict[str, Any]]) -> dict[str, float] | None:
     """Extract x-coordinate column boundaries from the GXBank English table header."""
     lower_texts = [w["text"].lower() for w in line_words]
     if not (
@@ -139,8 +144,11 @@ def _detect_column_bounds(line_words):
     if interest_idx is None:
         return None
 
-    def _span_x1(start_idx, next_idx):
-        return max(w["x1"] for w in line_words[start_idx:next_idx])
+    if not (desc_idx < money_idxs[0] < money_idxs[1] < interest_idx < closing_idx):
+        return None
+
+    def _span_x1(start_idx: int, next_idx: int) -> float:
+        return float(max(w["x1"] for w in line_words[start_idx:next_idx]))
 
     desc_x0 = line_words[desc_idx]["x0"]
     in_x0 = line_words[money_idxs[0]]["x0"]
@@ -160,8 +168,10 @@ def _detect_column_bounds(line_words):
     }
 
 
-def _bucket_line_words(line_words, bounds):
-    buckets = {
+def _bucket_line_words(
+    line_words: list[dict[str, Any]], bounds: dict[str, float]
+) -> dict[str, list[dict[str, Any]]]:
+    buckets: dict[str, list[dict[str, Any]]] = {
         "date": [],
         "desc": [],
         "money_in": [],
@@ -187,41 +197,82 @@ def _bucket_line_words(line_words, bounds):
     return buckets
 
 
-def _parse_col_amount(words):
+def _parse_col_amount(words: list[dict[str, Any]]) -> tuple[Decimal | None, list[str]]:
     if not words:
         return None, []
-    rm_val = None
-    extra_tokens = []
+    rm_val: Decimal | None = None
+    extra_tokens: list[str] = []
     for w in words:
         token = w["text"].strip()
         if rm_val is None and _AMOUNT_RE.match(token):
-            rm_val = _parse_decimal(token)
+            rm_val = normalize_decimal(token)
         else:
             extra_tokens.append(token)
     return rm_val, extra_tokens
 
 
-def _normalize_gxbank_date(day_str, month_str, year_str, stmt_year, stmt_month):
+def _split_desc_words_by_color(desc_words: list[dict[str, Any]]) -> tuple[str, str]:
+    payee_part = " ".join(
+        w["text"] for w in desc_words if not _is_memo_color(w.get("non_stroking_color"))
+    ).strip()
+    memo_part = " ".join(
+        w["text"] for w in desc_words if _is_memo_color(w.get("non_stroking_color"))
+    ).strip()
+    return payee_part, memo_part
+
+
+def _resolve_row_amount(
+    in_amt: Decimal | None,
+    out_amt: Decimal | None,
+    int_amt: Decimal | None,
+    label: str,
+    iso_date: str,
+) -> tuple[str | None, Decimal | None]:
+    populated: list[tuple[str, Decimal]] = []
+    if in_amt is not None:
+        populated.append(("IN", abs(in_amt)))
+    if out_amt is not None:
+        populated.append(("OUT", -abs(out_amt)))
+    if int_amt is not None:
+        populated.append(("INTEREST", abs(int_amt)))
+
+    if len(populated) == 1:
+        return populated[0]
+    if len(populated) > 1:
+        detail = f"in={in_amt}, out={out_amt}, interest={int_amt}"
+        raise ValueError(
+            f"{label} row on {iso_date} has multiple amount columns populated{pii_detail(detail)}"
+        )
+    return None, None
+
+
+def _normalize_gxbank_date(
+    day_str: str,
+    month_str: str,
+    year_str: str | None,
+    stmt_year: int | None,
+    stmt_month: int | None,
+) -> str:
     month = _MONTH_MAP.get(month_str.lower())
     if month is None:
         raise ValueError(f"Unrecognized GXBank month name '{month_str}'.")
     day = int(day_str)
-    if year_str is not None:
-        year = int(year_str)
-    else:
-        if stmt_year is None:
-            raise ValueError("Could not detect statement year for GXBank DD Mon date.")
-        year = stmt_year - 1 if (stmt_month is not None and month > stmt_month) else stmt_year
-    return f"{year:04d}-{month:02d}-{day:02d}"
+    raw_label = f"{day_str} {month_str}"
+    year = (
+        int(year_str)
+        if year_str is not None
+        else infer_statement_year(month, stmt_year, stmt_month, raw_label)
+    )
+    return format_iso_date(year, month, day, f"{raw_label} {year}".strip())
 
 
-def _parse_summary_bar(prev_line_text):
+def _parse_summary_bar(prev_line_text: str) -> dict[str, Decimal] | None:
     matches = _RM_SUMMARY_RE.findall(prev_line_text)
     if len(matches) != 4:
         return None
-    vals = []
+    vals: list[Decimal] = []
     for neg_prefix, num_str in matches:
-        val = _parse_decimal(num_str)
+        val = normalize_decimal(num_str)
         if neg_prefix == "-" and val > ZERO:
             val = -val
         vals.append(val)
@@ -233,18 +284,19 @@ def _parse_summary_bar(prev_line_text):
     }
 
 
-def parse_gxbank(pdf, label="GXBank"):
+def parse_gxbank(pdf: Any, label: str = "GXBank") -> list[dict[str, str]]:
+    """Parse a GXBank PDF statement using color-aware columns and 4-way Decimal checksums."""
     logger.info("Parsing %s via color-aware column extraction + Decimal checksums", label)
 
-    transactions = []
-    current_tx = None
+    transactions: list[dict[str, Any]] = []
+    current_tx: dict[str, Any] | None = None
     in_opening_row = False
 
-    stmt_year = None
-    stmt_month = None
-    opening_balance = None
-    summary_card = None
-    footer_totals = None
+    stmt_year: int | None = None
+    stmt_month: int | None = None
+    opening_balance: Decimal | None = None
+    summary_card: dict[str, Decimal] | None = None
+    footer_totals: dict[str, Decimal] | None = None
     statement_ended = False
     saw_tx_zone = False
     saw_no_tx_notice = False
@@ -256,7 +308,7 @@ def parse_gxbank(pdf, label="GXBank"):
         words = page.extract_words(extra_attrs=["non_stroking_color"]) or []
         lines = _group_words_into_lines(words)
 
-        bounds = None
+        bounds: dict[str, float] | None = None
         prev_line_text = ""
 
         for line in lines:
@@ -301,7 +353,7 @@ def parse_gxbank(pdf, label="GXBank"):
                 break
 
             # Per-page footer (GX Bank Berhad / Page 1-2)
-            if _PAGE_FOOTER_RE.match(full_text) or any(t in compact for t in _PAGE_FOOTER_TRIGGERS):
+            if _PAGE_FOOTER_RE.match(full_text) or compact.startswith("GXBANKBERHAD"):
                 break
 
             # Skip repeated Malay sub-header row
@@ -364,29 +416,8 @@ def parse_gxbank(pdf, label="GXBank"):
                     stmt_month,
                 )
 
-                tx_kind = None
-                tx_amount = None
-                populated = (
-                    [("IN", abs(in_amt)) for _ in (0,) if in_amt is not None]
-                    + [("OUT", -abs(out_amt)) for _ in (0,) if out_amt is not None]
-                    + [("INTEREST", abs(int_amt)) for _ in (0,) if int_amt is not None]
-                )
-
-                if len(populated) == 1:
-                    tx_kind, tx_amount = populated[0]
-                elif len(populated) > 1:
-                    detail = f"in={in_amt}, out={out_amt}, interest={int_amt}"
-                    raise ValueError(
-                        f"{label} row on {iso_date} has multiple amount columns populated"
-                        f"{pii_detail(detail)}"
-                    )
-
-                payee_part = " ".join(
-                    w["text"] for w in desc_words if not _is_memo_color(w.get("non_stroking_color"))
-                ).strip()
-                memo_part = " ".join(
-                    w["text"] for w in desc_words if _is_memo_color(w.get("non_stroking_color"))
-                ).strip()
+                tx_kind, tx_amount = _resolve_row_amount(in_amt, out_amt, int_amt, label, iso_date)
+                payee_part, memo_part = _split_desc_words_by_color(desc_words)
 
                 payee_lines = [payee_part] if payee_part else []
                 memo_lines = [memo_part] if memo_part else []
@@ -411,25 +442,16 @@ def parse_gxbank(pdf, label="GXBank"):
             # Continuation line belonging to the current transaction
             if current_tx:
                 if current_tx["amount"] is None:
-                    if in_amt is not None:
-                        current_tx["kind"], current_tx["amount"] = "IN", abs(in_amt)
-                    elif out_amt is not None:
-                        current_tx["kind"], current_tx["amount"] = "OUT", -abs(out_amt)
-                    elif int_amt is not None:
-                        current_tx["kind"], current_tx["amount"] = (
-                            "INTEREST",
-                            abs(int_amt),
-                        )
+                    tx_kind, tx_amount = _resolve_row_amount(
+                        in_amt, out_amt, int_amt, label, current_tx["Date"]
+                    )
+                    if tx_amount is not None:
+                        current_tx["kind"] = tx_kind
+                        current_tx["amount"] = tx_amount
                 if current_tx["balance"] is None and bal_amt is not None:
                     current_tx["balance"] = bal_amt
 
-                payee_part = " ".join(
-                    w["text"] for w in desc_words if not _is_memo_color(w.get("non_stroking_color"))
-                ).strip()
-                memo_part = " ".join(
-                    w["text"] for w in desc_words if _is_memo_color(w.get("non_stroking_color"))
-                ).strip()
-
+                payee_part, memo_part = _split_desc_words_by_color(desc_words)
                 if payee_part:
                     current_tx["payee_lines"].append(payee_part)
                 if memo_part:
@@ -460,6 +482,13 @@ def parse_gxbank(pdf, label="GXBank"):
             and opening_balance == closing_ref
             and zero_activity
         ):
+            if (
+                opening_balance is not None
+                and closing_ref is not None
+                and opening_balance != closing_ref
+            ):
+                detail = f"opening={opening_balance:.2f}, closing={closing_ref:.2f}"
+                raise ValueError(f"{label} empty-statement balance mismatch{pii_detail(detail)}")
             logger.info("Verified empty %s statement (0 transactions)", label)
             return []
         detail = f"open={opening_balance}, totals={reference_totals}"
@@ -531,26 +560,19 @@ def parse_gxbank(pdf, label="GXBank"):
             )
 
     logger.debug(
-        "%s checksums passed (%d transactions across %d pages)",
+        "%s checksums passed (%d transaction(s) across %d page(s))",
         label,
         len(transactions),
         len(pdf.pages),
     )
 
-    final_data = []
+    final_data: list[dict[str, str]] = []
     for tx in transactions:
         payee = _join_wrapped_lines(tx["payee_lines"])
         memo = _join_wrapped_lines(tx["memo_lines"])
         if not payee and memo:
             payee, memo = memo, ""
 
-        final_data.append(
-            {
-                "Date": tx["Date"],
-                "Payee": payee,
-                "Memo": memo,
-                "Amount": f"{tx['amount']:.2f}",
-            }
-        )
+        final_data.append(build_csv_row(tx["Date"], payee, memo, tx["amount"]))
 
     return final_data

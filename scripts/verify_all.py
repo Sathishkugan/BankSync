@@ -21,7 +21,8 @@ from log_config import configure_logging, safe_filename
 EXPECTED_HEADERS = ["Date", "Payee", "Memo", "Amount"]
 
 
-def run_unit_tests():
+def run_unit_tests() -> bool:
+    """Execute the synthetic unittest suite."""
     print("==> Running unit tests...")
     cmd = [
         sys.executable,
@@ -36,11 +37,18 @@ def run_unit_tests():
     return result.returncode == 0
 
 
-def validate_csv(csv_path):
+def validate_csv(csv_path: Path) -> tuple[bool, str]:
+    """Validate permissions, encoding/line-endings, headers, and field types of an output CSV."""
     if os.name == "posix":
         mode = stat.S_IMODE(csv_path.stat().st_mode)
         if mode != 0o600:
             return False, f"expected 0600 permissions, got {oct(mode)}"
+
+    raw_bytes = csv_path.read_bytes()
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return False, "unexpected UTF-8 BOM"
+    if b"\r\n" in raw_bytes:
+        return False, "unexpected CRLF line endings (expected LF)"
 
     with open(csv_path, encoding="utf-8", newline="") as f:
         reader = csv.reader(f)
@@ -67,10 +75,12 @@ def validate_csv(csv_path):
 
     if row_count == 0:
         return False, "CSV contains headers only (0 transaction rows)"
-    return True, f"{row_count} rows, 0600 perms"
+    row_label = "row" if row_count == 1 else "rows"
+    return True, f"{row_count} {row_label}, 0600 perms"
 
 
-def run_pdf_regression(test_dir):
+def run_pdf_regression(test_dir: str | Path, *, check_golden: bool = True) -> bool:
+    """Run parser.py end-to-end across any local PDFs in test_dir."""
     pdf_dir = Path(test_dir)
     if not pdf_dir.is_dir():
         print(f"==> Skipping local PDF regression ('{pdf_dir.name}/' not found).")
@@ -120,12 +130,24 @@ def run_pdf_regression(test_dir):
             expected_csv = scratch_dir / f"{pdf.stem}_{bank_type}.csv"
             if expected_csv.exists():
                 ok, detail = validate_csv(expected_csv)
-                if ok:
-                    print(f"  [PASS] {masked} ({bank_type}: {detail})")
-                    passed += 1
-                else:
+                if not ok:
                     print(f"  [FAIL] {masked} ({bank_type}): CSV validation failed — {detail}")
                     failed += 1
+                    continue
+
+                golden_csv = pdf_dir / f"{pdf.stem}_{bank_type}.csv"
+                if check_golden and golden_csv.is_file():
+                    if expected_csv.read_bytes() != golden_csv.read_bytes():
+                        print(
+                            f"  [FAIL] {masked} ({bank_type}): "
+                            "output differs from golden CSV snapshot"
+                        )
+                        failed += 1
+                        continue
+                    detail = f"{detail}, golden match"
+
+                print(f"  [PASS] {masked} ({bank_type}: {detail})")
+                passed += 1
             else:
                 print(f"  [PASS] {masked} ({bank_type}: verified empty statement, no CSV written)")
                 passed += 1
@@ -137,7 +159,8 @@ def run_pdf_regression(test_dir):
     return failed == 0
 
 
-def main():
+def main() -> None:
+    """Parse flags and run requested verification checks."""
     if os.name == "posix":
         os.umask(0o077)
     configure_logging(verbose=False, debug_pii=False)
@@ -155,10 +178,19 @@ def main():
         action="store_true",
         help="Run only synthetic unit tests without scanning local PDFs",
     )
+    parser.add_argument(
+        "--skip-golden",
+        action="store_true",
+        help="Validate CSV schema/permissions without comparing against golden CSV snapshots",
+    )
     args = parser.parse_args()
 
     unit_ok = run_unit_tests()
-    pdf_ok = True if args.unit_only else run_pdf_regression(args.test_dir)
+    pdf_ok = (
+        True
+        if args.unit_only
+        else run_pdf_regression(args.test_dir, check_golden=not args.skip_golden)
+    )
 
     if not (unit_ok and pdf_ok):
         sys.exit(1)
