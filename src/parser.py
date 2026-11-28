@@ -12,11 +12,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from config import load_config, resolve_bank_type
-from log_config import configure_logging, is_debug_pii, safe_filename
+from log_config import configure_logging, is_debug_pii, safe_display_path, safe_filename
 from parsers import BANK_REGISTRY
 from pdf_io import open_pdf
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 logger = logging.getLogger("banksync.cli")
 
@@ -37,6 +37,11 @@ def _fsync_directory(directory: Path) -> None:
 
 def _write_csv_atomic(output_file: Path, rows: list[dict[str, str]]) -> None:
     out_dir = output_file.parent
+    if output_file.is_symlink():
+        raise ValueError(
+            f"Refusing to overwrite symlinked output path: {safe_filename(output_file)}"
+        )
+
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -67,6 +72,26 @@ def _write_csv_atomic(output_file: Path, rows: list[dict[str, str]]) -> None:
         raise
 
 
+def _validate_output_dir(out_path: Path, *, dry_run: bool) -> None:
+    if out_path.exists() and not out_path.is_dir():
+        raise ValueError(f"Output path is not a directory: {safe_display_path(out_path)}")
+
+    if not dry_run:
+        out_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    if os.name == "posix" and out_path.exists():
+        st = out_path.stat()
+        if st.st_uid != os.geteuid():
+            raise ValueError(
+                f"Output directory is not owned by the current user: {safe_display_path(out_path)}"
+            )
+        if not dry_run and (stat.S_IMODE(st.st_mode) & 0o077):
+            logger.warning(
+                "Output directory has permissions broader than 0700; "
+                "consider running 'chmod 700' on it."
+            )
+
+
 def process_statement(
     pdf_path: str | Path,
     output_dir: str | Path,
@@ -84,16 +109,7 @@ def process_statement(
             raise FileNotFoundError(f"Input file not found: {masked_name}")
 
         out_path = Path(output_dir)
-        if out_path.exists() and not out_path.is_dir():
-            raise ValueError(f"Output path is not a directory: {safe_filename(out_path)}")
-
-        if not dry_run:
-            out_path.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if os.name == "posix" and (stat.S_IMODE(out_path.stat().st_mode) & 0o077):
-                logger.warning(
-                    "Output directory has permissions broader than 0700; "
-                    "consider running 'chmod 700' on it."
-                )
+        _validate_output_dir(out_path, dry_run=dry_run)
 
         cfg = load_config(config_path)
         bank_type = resolve_bank_type(path.name, cfg["prefixes"], bank_override=bank_override)
@@ -125,6 +141,8 @@ def process_statement(
                 return None
 
             output_file = out_path / f"{path.stem}_{bank_type}.csv"
+            if output_file.resolve().parent != out_path.resolve():
+                raise ValueError(f"Refusing unsafe output filename for {masked_name}")
             _write_csv_atomic(output_file, rows)
             logger.info("Generated %s (%d %s)", safe_filename(output_file), len(rows), tx_word)
             return output_file

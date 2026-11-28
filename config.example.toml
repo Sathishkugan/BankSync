@@ -1,14 +1,26 @@
 # BankSync Local Configuration Template
 #
-# Copy this file to config.toml and restrict its permissions:
-#   cp config.example.toml config.toml
-#   chmod 600 config.toml
+# Store this OUTSIDE the repository workspace for strict data isolation:
+#   install -d -m 700 ~/.config/banksync ~/.local/share/banksync/{input,output,archive}
+#   cp config.example.toml ~/.config/banksync/config.toml
+#   chmod 600 ~/.config/banksync/config.toml
 #
-# config.toml is gitignored and must NEVER be committed.
+# Config lookup order (unless --config or BANKSYNC_CONFIG is set):
+#   1. $XDG_CONFIG_HOME/banksync/config.toml (default: ~/.config/banksync/config.toml)
+#   2. Repo-local config.toml (legacy fallback; gitignored)
 
 [keyring]
 # OS credential store service name (KWallet, GNOME Keyring, macOS Keychain, Windows Credential Manager)
 service = "banksync"
+
+[paths]
+# Directories used by scripts/watcher.sh and scripts/verify_all.py.
+# Defaults below point outside the git repository under $XDG_DATA_HOME/banksync
+# (~/.local/share/banksync); override with any external 0700 folder if desired.
+# watch_dir = "~/.local/share/banksync/input"
+# output_dir = "~/.local/share/banksync/output"
+# archive_dir = "~/.local/share/banksync/archive"
+# test_dir = "~/.local/share/banksync/test_files"
 
 [routing.prefixes]
 # Map statement filename prefixes (case-insensitive, matched longest-prefix-first)

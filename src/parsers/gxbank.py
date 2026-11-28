@@ -475,13 +475,7 @@ def parse_gxbank(pdf: Any, label: str = "GXBank") -> list[dict[str, str]]:
             and reference_totals["OUT"] == ZERO
             and reference_totals["INTEREST"] == ZERO
         )
-        if saw_no_tx_notice or (
-            saw_tx_zone
-            and opening_balance is not None
-            and closing_ref is not None
-            and opening_balance == closing_ref
-            and zero_activity
-        ):
+        if saw_no_tx_notice:
             if (
                 opening_balance is not None
                 and closing_ref is not None
@@ -489,6 +483,15 @@ def parse_gxbank(pdf: Any, label: str = "GXBank") -> list[dict[str, str]]:
             ):
                 detail = f"opening={opening_balance:.2f}, closing={closing_ref:.2f}"
                 raise ValueError(f"{label} empty-statement balance mismatch{pii_detail(detail)}")
+            logger.info("Verified empty %s statement (0 transactions)", label)
+            return []
+        if (
+            saw_tx_zone
+            and opening_balance is not None
+            and closing_ref is not None
+            and opening_balance == closing_ref
+            and zero_activity
+        ):
             logger.info("Verified empty %s statement (0 transactions)", label)
             return []
         detail = f"open={opening_balance}, totals={reference_totals}"

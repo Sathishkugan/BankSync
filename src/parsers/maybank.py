@@ -8,7 +8,13 @@ from typing import Any
 
 from log_config import pii_detail
 
-from ._common import ZERO, build_csv_row, format_iso_date, infer_statement_year
+from ._common import (
+    ZERO,
+    build_csv_row,
+    format_iso_date,
+    infer_statement_year,
+    normalize_decimal,
+)
 
 logger = logging.getLogger("banksync.parsers.maybank")
 
@@ -49,8 +55,7 @@ def _parse_signed_decimal(raw_str: str) -> Decimal:
         s = f"0{s}"
     elif s.startswith("-."):
         s = f"-0{s[1:]}"
-    val = Decimal(s)
-    return ZERO if val == ZERO else val
+    return normalize_decimal(s)
 
 
 def _normalize_date(raw_date: str, stmt_year: int | None, stmt_month: int | None) -> str:
@@ -257,7 +262,7 @@ def parse_maybank_family(pdf: Any, label: str = "Maybank") -> list[dict[str, str
 
     final_data: list[dict[str, str]] = []
     for tx in transactions:
-        lines = tx.pop("desc_lines")
+        lines = tx["desc_lines"]
 
         if len(lines) >= 2:
             payee = lines[1]

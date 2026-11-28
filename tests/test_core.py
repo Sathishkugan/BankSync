@@ -20,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from config import load_config, resolve_bank_type
-from log_config import configure_logging, pii_detail, safe_filename
+from config import main as config_main
+from log_config import configure_logging, pii_detail, safe_display_path, safe_filename
 from parser import main as cli_main
 from parser import process_statement
 from parsers.cimb import _is_cimb_ref_token, _split_cimb_payee_memo, parse_cimb
@@ -63,6 +64,15 @@ class TestLogConfig(unittest.TestCase):
         self.assertEqual(pii_detail("amt=10.00"), " (re-run with --debug-pii to inspect)")
         configure_logging(verbose=False, debug_pii=True)
         self.assertEqual(pii_detail("amt=10.00"), " [amt=10.00]")
+
+    def test_safe_display_path_collapses_home_and_masks_digits(self):
+        long_acct = "8001" + "2345" + "6789"
+        fake_home = Path("/srv/banksync-home")
+        target = fake_home / "vault" / f"{long_acct}_202610.pdf"
+        with patch("log_config.Path.home", return_value=fake_home):
+            self.assertEqual(safe_display_path(target), "~/vault/8***6789_202610.pdf")
+            configure_logging(verbose=False, debug_pii=True)
+            self.assertEqual(safe_display_path(target), str(target))
 
 
 class TestMaybankHelpers(unittest.TestCase):
@@ -390,6 +400,132 @@ class TestConfigRouting(unittest.TestCase):
             self.assertEqual(cfg["keyring_service"], "custom")
             self.assertTrue(any("0600" in msg for msg in logs.output))
 
+    def test_xdg_isolation_env_overrides_and_validation(self):
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "BANKSYNC_CONFIG",
+                "BANKSYNC_WATCH_DIR",
+                "BANKSYNC_OUTPUT_DIR",
+                "BANKSYNC_ARCHIVE_DIR",
+                "BANKSYNC_TEST_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            xdg_cfg_home = tmp_path / "xdg_cfg"
+            xdg_data_home = tmp_path / "xdg_data"
+            cfg_dir = xdg_cfg_home / "banksync"
+            cfg_dir.mkdir(mode=0o700, parents=True)
+            xdg_cfg = cfg_dir / "config.toml"
+            xdg_cfg.write_text(
+                '[paths]\nwatch_dir = "~/custom_in"\n[routing.prefixes]\n"7" = "cimb"\n',
+                encoding="utf-8",
+            )
+            xdg_cfg.chmod(0o600)
+
+            env = {
+                **clean_env,
+                "HOME": str(tmp_path),
+                "XDG_CONFIG_HOME": str(xdg_cfg_home),
+                "XDG_DATA_HOME": str(xdg_data_home),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                cfg = load_config()
+                self.assertEqual(cfg["config_path"], xdg_cfg)
+                self.assertEqual(cfg["paths"]["watch_dir"], tmp_path / "custom_in")
+                self.assertEqual(cfg["paths"]["output_dir"], xdg_data_home / "banksync" / "output")
+                self.assertEqual(cfg["prefixes"]["7"], "cimb")
+
+                # Env override beats [paths] in config
+                with patch.dict(
+                    os.environ,
+                    {**env, "BANKSYNC_OUTPUT_DIR": str(tmp_path / "env_out")},
+                    clear=True,
+                ):
+                    cfg_env = load_config()
+                    self.assertEqual(cfg_env["paths"]["output_dir"], tmp_path / "env_out")
+
+                # Missing BANKSYNC_CONFIG fails loudly instead of falling back
+                with (
+                    patch.dict(
+                        os.environ,
+                        {**env, "BANKSYNC_CONFIG": str(tmp_path / "missing.toml")},
+                        clear=True,
+                    ),
+                    self.assertRaises(FileNotFoundError),
+                ):
+                    load_config()
+
+                # --watcher-paths outputs 4 null-delimited fields cleanly
+                buf = io.BytesIO()
+                fake_stdout = SimpleNamespace(buffer=buf)
+                with patch("config.sys.stdout", fake_stdout):
+                    rc = config_main(["--watcher-paths"])
+                self.assertEqual(rc, 0)
+                fields = buf.getvalue().decode("utf-8").split("\0")
+                self.assertEqual(
+                    fields,
+                    [
+                        str(xdg_cfg),
+                        str(tmp_path / "custom_in"),
+                        str(xdg_data_home / "banksync" / "output"),
+                        str(xdg_data_home / "banksync" / "archive"),
+                        "",
+                    ],
+                )
+
+    def test_unknown_keys_control_chars_and_repo_isolation_warning(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            bad_section = tmp_path / "bad_section.toml"
+            bad_section.write_text('[path]\nwatch_dir = "/tmp/x"\n', encoding="utf-8")
+            bad_section.chmod(0o600)
+            with self.assertRaises(ValueError):
+                load_config(bad_section)
+
+            bad_path_key = tmp_path / "bad_path.toml"
+            bad_path_key.write_text('[paths]\nwatch = "/tmp/x"\n', encoding="utf-8")
+            bad_path_key.chmod(0o600)
+            with self.assertRaises(ValueError):
+                load_config(bad_path_key)
+
+            valid_cfg = tmp_path / "valid.toml"
+            valid_cfg.write_text('[keyring]\nservice = "banksync"\n', encoding="utf-8")
+            valid_cfg.chmod(0o600)
+
+            with (
+                patch.dict(os.environ, {"BANKSYNC_WATCH_DIR": str(tmp_path / "bad\npath")}),
+                self.assertRaises(ValueError),
+            ):
+                load_config(valid_cfg)
+
+            with (
+                patch.dict(os.environ, {"BANKSYNC_WATCH_DIR": str(REPO_ROOT / "input")}),
+                self.assertLogs("banksync.config", level="WARNING") as logs,
+            ):
+                load_config(valid_cfg)
+            self.assertTrue(any("inside the repository workspace" in m for m in logs.output))
+
+            real_stat = Path.stat
+            with (
+                patch.object(
+                    Path,
+                    "stat",
+                    lambda self: (
+                        os.stat_result((0o100600, 0, 0, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+                        if self == valid_cfg
+                        else real_stat(self)
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                load_config(valid_cfg)
+
 
 class TestGxBankParser(unittest.TestCase):
     PRIMARY_RGB = (0.157, 0.204, 0.529)
@@ -670,16 +806,19 @@ class TestPdfIoAndCli(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
+            cfg_path = tmp_path / "config.toml"
+            cfg_path.write_text('[keyring]\nservice = "banksync"\n', encoding="utf-8")
+            cfg_path.chmod(0o600)
             pdf_file = tmp_path / "eStatement20260201-123456789.pdf"
             pdf_file.write_bytes(b"%PDF-1.4\n")
             out_dir = tmp_path / "out"
 
             with patch("parser.open_pdf", return_value=fake_pdf):
-                dry_res = process_statement(pdf_file, out_dir, dry_run=True)
+                dry_res = process_statement(pdf_file, out_dir, config_path=cfg_path, dry_run=True)
                 self.assertIsNone(dry_res)
                 self.assertFalse(out_dir.exists())
 
-                out_csv = process_statement(pdf_file, out_dir)
+                out_csv = process_statement(pdf_file, out_dir, config_path=cfg_path)
 
             if out_csv is None:
                 self.fail("Expected CSV path from process_statement()")
@@ -699,7 +838,36 @@ class TestPdfIoAndCli(unittest.TestCase):
             not_a_dir = tmp_path / "regular_file"
             not_a_dir.write_text("x", encoding="utf-8")
             with self.assertRaises(ValueError):
-                process_statement(pdf_file, not_a_dir)
+                process_statement(pdf_file, not_a_dir, config_path=cfg_path)
+
+            # Symlink at target output CSV path must be refused
+            sym_dir = tmp_path / "sym_out"
+            sym_dir.mkdir(mode=0o700)
+            victim = tmp_path / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            (sym_dir / "eStatement20260201-123456789_cimb.csv").symlink_to(victim)
+            with (
+                patch("parser.open_pdf", return_value=fake_pdf),
+                self.assertRaises(ValueError),
+            ):
+                process_statement(pdf_file, sym_dir, config_path=cfg_path)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+            # Foreign-owned output directory must be refused
+            real_stat = Path.stat
+            with (
+                patch.object(
+                    Path,
+                    "stat",
+                    lambda self: (
+                        os.stat_result((0o040700, 0, 0, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
+                        if self == out_dir
+                        else real_stat(self)
+                    ),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                process_statement(pdf_file, out_dir, config_path=cfg_path)
 
             # CLI exit codes and PII-safe unexpected exception handling
             stderr_buf = io.StringIO()

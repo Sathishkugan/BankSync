@@ -2,7 +2,7 @@
 
 Offline-first Malaysian bank statement PDF-to-CSV converter built for clean imports into **KMyMoney**.
 
-All parsing runs 100% locally with zero network calls, zero telemetry, OS-native encrypted password storage, and exact `Decimal` checksum verification.
+All parsing runs 100% locally with zero network calls, zero telemetry, OS-native encrypted password storage, external XDG data/config isolation, and exact `Decimal` checksum verification.
 
 ---
 
@@ -31,20 +31,20 @@ All parsing runs 100% locally with zero network calls, zero telemetry, OS-native
 git clone git@github.com:Sathishkugan/BankSync.git
 cd BankSync
 python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+./venv/bin/pip install -r requirements.txt
 ```
 
-### 2. Configure Statement Filename Prefixes
+### 2. Configure Outside the Repository Workspace (Recommended)
 
-BankSync routes statements automatically using the leading character(s) of the PDF filename. The universal prefix (`e` for CIMB) works out of the box; map your own account prefixes in a local `config.toml` (gitignored):
+Keep personal configuration, statements, and generated CSVs **outside** the repository workspace so workspace tools/agents never share a directory with your financial data:
 
 ```bash
-cp config.example.toml config.toml
-chmod 600 config.toml
+install -d -m 700 ~/.config/banksync ~/.local/share/banksync/{input,output,archive}
+cp config.example.toml ~/.config/banksync/config.toml
+chmod 600 ~/.config/banksync/config.toml
 ```
 
-Edit `config.toml` and set the starting digit(s) of your statement filenames under `[routing.prefixes]`:
+Edit `~/.config/banksync/config.toml` and set the starting digit(s) of your statement filenames under `[routing.prefixes]`:
 
 ```toml
 [routing.prefixes]
@@ -53,22 +53,24 @@ Edit `config.toml` and set the starting digit(s) of your statement filenames und
 "8" = "gxbank"
 ```
 
+- **Config lookup precedence:** `--config <path>` > `BANKSYNC_CONFIG` env var > `$XDG_CONFIG_HOME/banksync/config.toml` (`~/.config/banksync/config.toml`) > repo-local `config.toml` (legacy fallback).
+- **Runtime path overrides:** Customize `watch_dir`, `output_dir`, `archive_dir`, and `test_dir` under `[paths]` in `config.toml` or via `BANKSYNC_WATCH_DIR`, `BANKSYNC_OUTPUT_DIR`, `BANKSYNC_ARCHIVE_DIR`, and `BANKSYNC_TEST_DIR`.
+
 ### 3. Store Encrypted PDF Passwords in Your OS Keyring
 
 Never store PDF passwords in plaintext files. Register them once in your OS credential store (only required for password-protected statements):
 
 ```bash
-keyring set banksync cimb
-keyring set banksync maybank
-keyring set banksync mae
-keyring set banksync gxbank
+./venv/bin/keyring set banksync cimb
+./venv/bin/keyring set banksync maybank
+./venv/bin/keyring set banksync mae
+./venv/bin/keyring set banksync gxbank
 ```
 
 ### 4. Convert a Statement
 
 ```bash
-mkdir -m 700 -p output
-venv/bin/python src/parser.py /path/to/statement.pdf output/
+./venv/bin/python src/parser.py /path/to/statement.pdf ~/.local/share/banksync/output/
 ```
 
 #### CLI Options
@@ -78,7 +80,7 @@ venv/bin/python src/parser.py /path/to/statement.pdf output/
 | `--bank {maybank,mae,cimb,gxbank}` | Override automatic prefix routing for a single file |
 | `--config /path/to/custom.toml` | Load an alternate TOML configuration file |
 | `--dry-run` | Parse and verify all checksums without creating or writing CSV files |
-| `-v`, `--verbose` | Show PII-safe debug logs (account numbers and local paths remain masked) |
+| `-v`, `--verbose` | Show PII-safe debug logs (account numbers and `$HOME` paths remain masked) |
 | `--debug-pii` | Local troubleshooting only; prints unredacted amounts/descriptions to `stderr` |
 | `--version` | Show BankSync CLI version and exit |
 
@@ -103,7 +105,7 @@ Date,Payee,Memo,Amount
 
 ## Optional: Linux Background Watcher (`systemd`)
 
-On Linux, `scripts/watcher.sh` sweeps any existing PDFs in `input/` on startup, monitors `input/` for newly written or moved PDFs, verifies PDF MIME types, rejects symlinks, writes `0600` CSVs to `output/`, and moves processed PDFs to `archive/` (failed files remain in `input/`).
+On Linux, `scripts/watcher.sh` reads your external XDG/configured paths (defaulting to `~/.local/share/banksync/{input,output,archive}`), sweeps any backlog PDFs on startup, monitors `watch_dir` for newly written or moved PDFs, verifies `application/pdf` MIME types, rejects symlinks and foreign-owned files, writes `0600` CSVs to `output_dir`, and moves processed PDFs safely to `archive_dir` without overwriting collisions (failed files stay in `watch_dir`).
 
 1. Install dependencies:
    - **Fedora:** `sudo dnf install inotify-tools file`
@@ -121,6 +123,10 @@ Type=simple
 ExecStart=%h/BankSync/scripts/watcher.sh
 Restart=on-failure
 RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
 
 [Install]
 WantedBy=default.target
@@ -138,16 +144,16 @@ journalctl --user -u banksync.service -n 20
 
 ## Verification & Testing
 
-Run both the synthetic unit tests and (if local PDFs are present in `test_files/`) the full regression check (including golden CSV parity when `*_bank.csv` snapshots exist):
+Run both the synthetic unit tests and (if local PDFs exist in `~/.local/share/banksync/test_files` or `--test-dir`) the full regression check:
 
 ```bash
-venv/bin/python scripts/verify_all.py
+./venv/bin/python scripts/verify_all.py
 ```
 
 Run only the synthetic unit tests without local PDFs:
 
 ```bash
-venv/bin/python scripts/verify_all.py --unit-only
+./venv/bin/python scripts/verify_all.py --unit-only
 ```
 
 For contributor security hygiene, install the tracked pre-commit hook before making commits:
@@ -164,7 +170,7 @@ chmod 700 .git/hooks/pre-commit
 ```text
 BankSync/
 ├── .github/workflows/ci.yml # Automated unit tests, Ruff, ShellCheck, & security scans
-├── config.example.toml      # Sample configuration template
+├── config.example.toml      # Sample configuration template (copy to ~/.config/banksync/)
 ├── LICENSE                  # Copyright & proprietary license terms
 ├── pyproject.toml           # Project metadata, optional dev tools, & CLI entry point
 ├── requirements.txt         # Pinned runtime dependencies
@@ -175,7 +181,7 @@ BankSync/
 │   ├── verify_all.py        # Unit + local PDF regression runner
 │   └── watcher.sh           # Linux inotifywait auto-processing daemon
 ├── src/
-│   ├── config.py            # TOML config & longest-prefix routing loader
+│   ├── config.py            # TOML config, XDG isolation, & prefix routing loader
 │   ├── log_config.py        # PII-redacting logging setup
 │   ├── parser.py            # CLI entry point & 0600 atomic CSV writer
 │   ├── pdf_io.py            # Shared keyring-backed PDF unlock & validation
@@ -197,4 +203,3 @@ Read [SECURITY.md](SECURITY.md) before modifying the code, reporting a parsing b
 ## License
 
 Copyright (c) 2026 Sathishkugan — All Rights Reserved. See [LICENSE](LICENSE).
-

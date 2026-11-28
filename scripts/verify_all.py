@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from config import load_config, resolve_bank_type
-from log_config import configure_logging, safe_filename
+from log_config import configure_logging, safe_display_path, safe_filename
 
 EXPECTED_HEADERS = ["Date", "Payee", "Memo", "Amount"]
 
@@ -79,20 +79,46 @@ def validate_csv(csv_path: Path) -> tuple[bool, str]:
     return True, f"{row_count} {row_label}, 0600 perms"
 
 
-def run_pdf_regression(test_dir: str | Path, *, check_golden: bool = True) -> bool:
-    """Run parser.py end-to-end across any local PDFs in test_dir."""
-    pdf_dir = Path(test_dir)
+def _resolve_regression_dir(explicit_test_dir: str | None, configured_dir: Path) -> Path:
+    if explicit_test_dir is not None:
+        return Path(explicit_test_dir).expanduser()
+    if configured_dir.is_dir():
+        return configured_dir
+    legacy_dir = REPO_ROOT / "test_files"
+    if legacy_dir.is_dir():
+        return legacy_dir
+    return configured_dir
+
+
+def run_pdf_regression(
+    explicit_test_dir: str | None,
+    *,
+    config_path: str | None = None,
+    check_golden: bool = True,
+) -> bool:
+    """Run parser.py end-to-end across any local PDFs in the resolved fixture directory."""
+    cfg = load_config(config_path)
+    pdf_dir = _resolve_regression_dir(explicit_test_dir, cfg["paths"]["test_dir"])
+
     if not pdf_dir.is_dir():
-        print(f"==> Skipping local PDF regression ('{pdf_dir.name}/' not found).")
+        print(f"==> Skipping local PDF regression ({safe_display_path(pdf_dir)} not found).")
         return True
 
     pdfs = sorted(p for p in pdf_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
     if not pdfs:
-        print(f"==> Skipping local PDF regression (no PDFs found in '{pdf_dir.name}/').")
+        print(f"==> Skipping local PDF regression (no PDFs found in {safe_display_path(pdf_dir)}).")
         return True
 
-    print(f"==> Running local PDF regression across {len(pdfs)} statement(s)...")
-    cfg = load_config()
+    if pdf_dir.resolve().is_relative_to(REPO_ROOT.resolve()):
+        print(
+            f"==> NOTE: PDF fixtures in {safe_display_path(pdf_dir)} reside inside the repo; "
+            "move them to ~/.local/share/banksync/test_files for workspace isolation."
+        )
+
+    print(
+        f"==> Running local PDF regression across {len(pdfs)} statement(s) "
+        f"in {safe_display_path(pdf_dir)}..."
+    )
     scratch_dir = pdf_dir / ".verify_tmp"
     passed = 0
     failed = 0
@@ -119,6 +145,8 @@ def run_pdf_regression(test_dir: str | Path, *, check_golden: bool = True) -> bo
                 str(pdf),
                 str(scratch_dir),
             ]
+            if cfg["config_path"] is not None:
+                cmd.extend(["--config", str(cfg["config_path"])])
             proc = subprocess.run(cmd, check=False, capture_output=True, text=True)  # noqa: S603
 
             if proc.returncode != 0:
@@ -170,8 +198,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--test-dir",
-        default=str(REPO_ROOT / "test_files"),
-        help="Directory containing local test PDF statements (default: test_files/)",
+        default=None,
+        help="Directory with test PDFs (default: XDG test_files or repo fallback)",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to custom TOML config file",
     )
     parser.add_argument(
         "--unit-only",
@@ -189,7 +222,11 @@ def main() -> None:
     pdf_ok = (
         True
         if args.unit_only
-        else run_pdf_regression(args.test_dir, check_golden=not args.skip_golden)
+        else run_pdf_regression(
+            args.test_dir,
+            config_path=args.config,
+            check_golden=not args.skip_golden,
+        )
     )
 
     if not (unit_ok and pdf_ok):

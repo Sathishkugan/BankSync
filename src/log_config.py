@@ -1,4 +1,4 @@
-"""PII-safe logging configuration and filename/error redaction helpers."""
+"""PII-safe logging configuration and filename/path redaction helpers."""
 
 import logging
 import re
@@ -64,4 +64,18 @@ def safe_filename(path_or_name: str | Path) -> str:
     if _STATE["debug_pii"]:
         return name
     masked = _ACCOUNT_HYPHEN_RE.sub(_mask_digits, name)
+    return _LONG_DIGITS_RE.sub(_mask_digits, masked)
+
+
+def safe_display_path(path_or_str: str | Path) -> str:
+    """Collapse $HOME to '~' and mask account digits unless --debug-pii is enabled."""
+    path = Path(path_or_str)
+    if _STATE["debug_pii"]:
+        return str(path)
+    try:
+        rel = path.relative_to(Path.home())
+        rendered = "~" if str(rel) == "." else f"~/{rel}"
+    except ValueError:
+        rendered = str(path)
+    masked = _ACCOUNT_HYPHEN_RE.sub(_mask_digits, rendered)
     return _LONG_DIGITS_RE.sub(_mask_digits, masked)
