@@ -516,10 +516,10 @@ class TestConfigRouting(unittest.TestCase):
                 patch.object(
                     Path,
                     "stat",
-                    lambda self: (
+                    lambda self, **kwargs: (  # Python 3.12+ passes follow_symlinks
                         os.stat_result((0o100600, 0, 0, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
                         if self == valid_cfg
-                        else real_stat(self)
+                        else real_stat(self, **kwargs)
                     ),
                 ),
                 self.assertRaises(ValueError),
@@ -859,10 +859,10 @@ class TestPdfIoAndCli(unittest.TestCase):
                 patch.object(
                     Path,
                     "stat",
-                    lambda self: (
+                    lambda self, **kwargs: (  # Python 3.12+ passes follow_symlinks
                         os.stat_result((0o040700, 0, 0, 1, os.geteuid() + 1, 0, 0, 0, 0, 0))
                         if self == out_dir
-                        else real_stat(self)
+                        else real_stat(self, **kwargs)
                     ),
                 ),
                 self.assertRaises(ValueError),
